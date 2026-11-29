@@ -39,8 +39,12 @@ fi
 # systemd-stub picks from that list by SMBIOS identity, which the OLED, LCD
 # and X Plus models share. Omarchy's kernel carries the tree, found the way
 # dtb-uki.sh finds it; without it the list stays and an earlier pin goes.
+# linux-omarchy's own tree comes first: the glob sorts linux-omarchy-isp/
+# (the ISP fallback kernel) before linux-omarchy/, and picking it pinned an
+# older tree into every boot image. Omarchy's surface-pro-11.sh does the same.
 surface_pro11_dtb=""
-for dtb in "$dtb_root"/linux-omarchy*/qcom/x1e80100-microsoft-denali-oled.dtb; do
+for dtb in "$dtb_root"/linux-omarchy/qcom/x1e80100-microsoft-denali-oled.dtb \
+  "$dtb_root"/linux-omarchy*/qcom/x1e80100-microsoft-denali-oled.dtb; do
   if [[ -f $dtb ]]; then
     surface_pro11_dtb=$dtb
     break
