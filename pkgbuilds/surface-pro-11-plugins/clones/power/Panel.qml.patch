@@ -10,7 +10,7 @@
    readonly property var batteryService: bar && bar.shell && typeof bar.shell.firstPartyServiceFor === "function"
      ? bar.shell.firstPartyServiceFor("omarchy.battery") : null
    readonly property bool showPercentage: setting("showPercentage", false) === true
-@@ -407,6 +410,13 @@
+@@ -407,35 +410,38 @@
      }
    }
  
@@ -24,7 +24,75 @@
    Timer { interval: 5000; running: root.opened; repeat: true; onTriggered: root.refresh() }
  
    // Rotate the status phrase while the panel is open and we're in a
-@@ -640,6 +650,13 @@
+-  // rotating state (charging or on battery). The text swap is wrapped in a
+-  // fade so the changeover reads as one organism rather than a hard cut.
++  // rotating state (charging or on battery). The swap is stepped at 4 fps
++  // like the charging pulse: one dimmed frame, then the new phrase at full
++  // opacity, instead of a vsync-rate fade.
+   Timer {
+     id: phraseTimer
+     interval: 2800
+     running: root.opened && root.rotatingPhrases
+     repeat: true
+     triggeredOnStart: false
+-    onTriggered: phraseSwap.restart()
++    onTriggered: {
++      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 0.35
++      phraseSwap.restart()
++    }
+   }
+ 
+-  SequentialAnimation {
++  Timer {
+     id: phraseSwap
+-    PropertyAnimation {
+-      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+-      to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
+-    }
+-    ScriptAction {
+-      script: {
+-        var n = root.activePhrases.length
+-        if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
+-      }
+-    }
+-    PropertyAnimation {
+-      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+-      to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
++    interval: 250
++    onTriggered: {
++      var n = root.activePhrases.length
++      if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
++      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 1.0
+     }
+   }
+ 
+@@ -592,12 +598,19 @@
+             Behavior on color { ColorAnimation { duration: Style.duration(220) } }
+ 
+             // Subtle pulse while charging — visible signal that energy is flowing in.
+-            SequentialAnimation on opacity {
+-              running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
+-              loops: Animation.Infinite
+-              alwaysRunToEnd: true
+-              NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
+-              NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
++            // Stepped at 4 fps (8 frames, about 2 s per breath) rather than a
++            // vsync-rate animation, so an open panel doesn't keep the shell
++            // drawing every frame and show up in the power draw it reports.
++            readonly property bool pulsing: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
++            property int pulseFrame: 0
++            opacity: pulsing ? 0.775 + 0.225 * Math.cos(2 * Math.PI * pulseFrame / 8) : 1
++            onPulsingChanged: pulseFrame = 0
++
++            Timer {
++              interval: 250
++              repeat: true
++              running: barFill.pulsing
++              onTriggered: barFill.pulseFrame = (barFill.pulseFrame + 1) % 8
+             }
+           }
+ 
+@@ -640,6 +653,13 @@
                  label: Commons.I18n.t("power.batteryHealth")
                  value: root.reading(root.batteryInfo.health)
                }
