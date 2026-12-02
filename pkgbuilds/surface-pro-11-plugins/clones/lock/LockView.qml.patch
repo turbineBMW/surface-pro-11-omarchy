@@ -1,7 +1,7 @@
 --- a/LockView.qml
 +++ b/LockView.qml
-@@ -12,6 +12,8 @@
-   property int backgroundVersion: 0
+@@ -14,6 +14,8 @@
+   property size wallpaperDecodeSize: Qt.size(0, 0)
    property bool fingerprintConfigured: false
    property bool fingerprintUnavailable: false
 +  property bool faceConfigured: false
@@ -9,7 +9,7 @@
    property bool authenticatingPassword: false
    property string failureMessage: ""
    property int failedAttempts: 0
-@@ -27,9 +29,10 @@
+@@ -30,9 +32,10 @@
    readonly property int fieldFontSize: Math.round(Style.font.heading * 1.125)
    readonly property int passwordDotFontSize: Math.round(Style.font.heading * 1.33)
    readonly property int passwordDotLetterSpacing: Math.round(Style.font.heading * 0.19)
@@ -23,7 +23,7 @@
    // Shrink the dots to fit once the password outgrows the field, so every
    // keystroke stays visible — otherwise long passwords clip with no feedback.
    readonly property real passwordDotScale: dotMetrics.advanceWidth > 0
-@@ -45,6 +48,7 @@
+@@ -48,6 +51,7 @@
    readonly property bool video: Util.isVideoPath(root.backgroundPath)
  
    signal submitPassword(string password)
@@ -31,7 +31,7 @@
    signal passwordTextEdited(string password)
    signal clearFailureRequested()
    signal wakeRequested()
-@@ -181,6 +185,7 @@
+@@ -224,6 +228,7 @@
            var submitted = root.passwordText
            root.passwordTextEdited("")
            if (submitted.length > 0) root.submitPassword(submitted)
@@ -39,7 +39,7 @@
          }
  
          Keys.onPressed: function(event) {
-@@ -199,12 +204,12 @@
+@@ -242,12 +247,12 @@
        Text {
          textFormat: Text.PlainText
          anchors.fill: passwordInput
@@ -55,7 +55,7 @@
          horizontalAlignment: Text.AlignHCenter
          verticalAlignment: Text.AlignVCenter
          elide: Text.ElideRight
-@@ -228,6 +233,24 @@
+@@ -271,6 +276,24 @@
          font.family: Style.font.family
          font.pixelSize: Math.round(root.fieldFontSize * 1.1)
          horizontalAlignment: Text.AlignHCenter

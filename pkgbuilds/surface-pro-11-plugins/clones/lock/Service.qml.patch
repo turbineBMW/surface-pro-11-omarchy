@@ -1,6 +1,6 @@
 --- a/Service.qml
 +++ b/Service.qml
-@@ -24,6 +24,16 @@
+@@ -25,6 +25,16 @@
    property bool fingerprintAuthenticating: false
    property bool passwordPamConfigured: false
    property bool fingerprintConfigured: false
@@ -17,7 +17,7 @@
    property int fingerprintUnreachedStreak: 0
    property bool fingerprintAttemptReachedDevice: false
    property bool fingerprintAttemptFastError: false
-@@ -70,7 +80,7 @@
+@@ -78,7 +88,7 @@
    function currentlyLocked() {
      return lockRequested || sessionLock.locked || sessionLock.secure
    }
@@ -26,7 +26,7 @@
    // A prompt clears the unavailable notice before the attempt finishes.
    readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
  
-@@ -212,6 +222,11 @@
+@@ -220,6 +230,11 @@
      fingerprintResumeTimer.stop()
      if (passwordPam.active) passwordPam.abort()
      if (fingerprintPam.active) fingerprintPam.abort()
@@ -38,7 +38,7 @@
    }
  
    function beginLock() {
-@@ -229,6 +244,7 @@
+@@ -237,6 +252,7 @@
      Qt.callLater(function() {
        root.refreshBackground()
        root.refreshFingerprintStatus()
@@ -46,7 +46,7 @@
      })
  
      return true
-@@ -386,6 +402,52 @@
+@@ -399,6 +415,52 @@
      runWake()
    }
  
@@ -99,7 +99,7 @@
    function startFingerprint() {
      if (!lockRequested || !sessionLock.secure || !fingerprintConfigured || fingerprintPaused) return
      if (fingerprintPam.active || fingerprintAuthenticating) return
-@@ -475,6 +537,7 @@
+@@ -488,6 +550,7 @@
          sessionLockStabilizeTimer.stop()
          pendingSessionLockTimer.stop()
          root.startFingerprint()
@@ -107,8 +107,8 @@
        }
      }
  
-@@ -513,6 +576,8 @@
-         backgroundVersion: root.backgroundVersion
+@@ -529,6 +592,8 @@
+         wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
          fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
          fingerprintUnavailable: root.fingerprintUnavailable
 +        faceConfigured: root.faceConfigured
@@ -116,7 +116,7 @@
          authenticatingPassword: root.authenticatingPassword
          failureMessage: root.failureMessage
          failedAttempts: root.failedAttempts
-@@ -521,8 +586,12 @@
+@@ -537,8 +602,12 @@
          passwordText: root.enteredPassword
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
@@ -130,8 +130,8 @@
        }
  
      }
-@@ -549,6 +618,8 @@
-       backgroundVersion: root.backgroundVersion
+@@ -568,6 +637,8 @@
+       wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
        fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
        fingerprintUnavailable: root.fingerprintUnavailable
 +      faceConfigured: root.faceConfigured
@@ -139,7 +139,7 @@
        authenticatingPassword: false
        failureMessage: ""
        failedAttempts: 0
-@@ -604,6 +675,62 @@
+@@ -630,6 +701,62 @@
      }
    }
  
@@ -199,10 +199,10 @@
 +    }
 +  }
 +
-   // The lock only starts decoding its wallpaper once locked, and a machine
-   // suspending right after locking froze that decode partway: waking showed
-   // the password field on a bare background, then the wallpaper popped in.
-@@ -782,10 +909,10 @@
+   // The desktop background service already decodes and caches still wallpapers
+   // per output at physical screen size. Sharing that cache entry per output
+   // avoids decoding the wallpaper twice at startup and on theme changes, and
+@@ -858,10 +985,10 @@
          root.armBlankTimer(resumeMs)
          return
        }
@@ -217,7 +217,7 @@
      }
    }
  
-@@ -799,7 +926,7 @@
+@@ -875,7 +1002,7 @@
      timeout: idleBlankTimer.idleMs / 1000
      respectInhibitors: false
      onIsIdleChanged: {
@@ -226,7 +226,7 @@
      }
    }
  
-@@ -859,6 +986,12 @@
+@@ -935,6 +1062,12 @@
      else armBlankTimer()
    }
  
@@ -239,7 +239,7 @@
    FileView {
      path: "/etc/pam.d/omarchy-lock-password"
      watchChanges: true
-@@ -883,6 +1016,7 @@
+@@ -959,6 +1092,7 @@
      knownScreenCount = realScreenCount()
      refreshBackground()
      refreshFingerprintStatus()
@@ -247,7 +247,7 @@
      checkStrandedLock()
    }
  
-@@ -912,6 +1046,9 @@
+@@ -988,6 +1122,9 @@
          passwordPam: root.passwordPamConfigured,
          fingerprint: root.fingerprintConfigured,
          fingerprintUnavailable: root.fingerprintUnavailable,
@@ -257,7 +257,7 @@
          authenticating: root.authenticating,
          lastEvent: root.lastEvent,
          lastEventAt: root.lastEventAt
-@@ -921,6 +1058,7 @@
+@@ -997,6 +1134,7 @@
      function preview(): string {
        root.refreshBackground()
        root.refreshFingerprintStatus()
