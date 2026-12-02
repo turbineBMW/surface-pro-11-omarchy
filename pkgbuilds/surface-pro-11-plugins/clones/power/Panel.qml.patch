@@ -1,6 +1,15 @@
 --- a/Panel.qml
 +++ b/Panel.qml
-@@ -21,6 +21,9 @@
+@@ -16,11 +16,18 @@
+   property var batteryInfo: ({})
+   property var profiles: []
+   property string activeProfile: ""
++  // On the power-saver profile the looping animations step at 4 fps instead
++  // of running every display frame, which otherwise shows up in the very
++  // power draw this panel reports.
++  readonly property bool lowPowerMotion: activeProfile === "power-saver"
+   property int profileIndex: 0
+   property string activeChargeLimit: ""
    property string focusRow: "profile"
    property string chargeLimitError: ""
    property bool cursorActive: false
@@ -10,7 +19,7 @@
    readonly property var batteryService: bar && bar.shell && typeof bar.shell.firstPartyServiceFor === "function"
      ? bar.shell.firstPartyServiceFor("omarchy.battery") : null
    readonly property bool showPercentage: setting("showPercentage", false) === true
-@@ -407,35 +410,38 @@
+@@ -407,18 +414,34 @@
      }
    }
  
@@ -24,11 +33,11 @@
    Timer { interval: 5000; running: root.opened; repeat: true; onTriggered: root.refresh() }
  
    // Rotate the status phrase while the panel is open and we're in a
--  // rotating state (charging or on battery). The text swap is wrapped in a
+   // rotating state (charging or on battery). The text swap is wrapped in a
 -  // fade so the changeover reads as one organism rather than a hard cut.
-+  // rotating state (charging or on battery). The swap is stepped at 4 fps
-+  // like the charging pulse: one dimmed frame, then the new phrase at full
-+  // opacity, instead of a vsync-rate fade.
++  // fade so the changeover reads as one organism rather than a hard cut. On
++  // power saver it is stepped at 4 fps instead: one dimmed frame, then the
++  // new phrase at full opacity.
    Timer {
      id: phraseTimer
      interval: 2800
@@ -37,62 +46,91 @@
      triggeredOnStart: false
 -    onTriggered: phraseSwap.restart()
 +    onTriggered: {
++      if (!root.lowPowerMotion) {
++        phraseSwap.restart()
++        return
++      }
 +      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 0.35
-+      phraseSwap.restart()
++      phraseStep.restart()
 +    }
    }
  
--  SequentialAnimation {
-+  Timer {
-     id: phraseSwap
--    PropertyAnimation {
--      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
--      to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
--    }
+   SequentialAnimation {
+@@ -427,18 +450,27 @@
+       target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+       to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
+     }
 -    ScriptAction {
 -      script: {
 -        var n = root.activePhrases.length
 -        if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
 -      }
 -    }
--    PropertyAnimation {
--      target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
--      to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
-+    interval: 250
-+    onTriggered: {
-+      var n = root.activePhrases.length
-+      if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
-+      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 1.0
++    ScriptAction { script: root.nextPhrase() }
+     PropertyAnimation {
+       target: panel.loadedContent ? panel.loadedContent.heroStatus : null; property: "opacity"
+       to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
      }
    }
  
-@@ -592,12 +598,19 @@
++  Timer {
++    id: phraseStep
++    interval: 250
++    onTriggered: {
++      root.nextPhrase()
++      if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 1.0
++    }
++  }
++
++  function nextPhrase() {
++    var n = root.activePhrases.length
++    if (n > 0) root.phraseIndex = (root.phraseIndex + 1) % n
++  }
++
+   // If we leave a rotating state mid-swap, halt the animation and snap back
+   // to full opacity so "FULLY CHARGED" is legible immediately rather than
+   // appearing dimmed.
+@@ -447,6 +479,7 @@
+     function onRotatingPhrasesChanged() {
+       if (!root.rotatingPhrases) {
+         phraseSwap.stop()
++        phraseStep.stop()
+         if (panel.loadedContent) panel.loadedContent.heroStatus.opacity = 1.0
+       }
+     }
+@@ -592,13 +625,29 @@
              Behavior on color { ColorAnimation { duration: Style.duration(220) } }
  
              // Subtle pulse while charging — visible signal that energy is flowing in.
 -            SequentialAnimation on opacity {
 -              running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
--              loops: Animation.Infinite
--              alwaysRunToEnd: true
--              NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
--              NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
-+            // Stepped at 4 fps (8 frames, about 2 s per breath) rather than a
-+            // vsync-rate animation, so an open panel doesn't keep the shell
-+            // drawing every frame and show up in the power draw it reports.
++            // Smooth normally; on power saver it steps at 4 fps (8 frames,
++            // about 2 s per breath) so the shell isn't redrawing every frame.
 +            readonly property bool pulsing: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
++            property real pulseSmooth: 1
 +            property int pulseFrame: 0
-+            opacity: pulsing ? 0.775 + 0.225 * Math.cos(2 * Math.PI * pulseFrame / 8) : 1
++            opacity: !pulsing ? 1
++              : root.lowPowerMotion ? 0.775 + 0.225 * Math.cos(2 * Math.PI * pulseFrame / 8) : pulseSmooth
 +            onPulsingChanged: pulseFrame = 0
++
++            SequentialAnimation on pulseSmooth {
++              running: barFill.pulsing && !root.lowPowerMotion
+               loops: Animation.Infinite
+               alwaysRunToEnd: true
+               NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
+               NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
+             }
 +
 +            Timer {
 +              interval: 250
 +              repeat: true
-+              running: barFill.pulsing
++              running: barFill.pulsing && root.lowPowerMotion
 +              onTriggered: barFill.pulseFrame = (barFill.pulseFrame + 1) % 8
-             }
++            }
            }
  
-@@ -640,6 +653,13 @@
+           // Mark the charge limit stop directly on the bar when actively enforcing it.
+@@ -640,6 +689,13 @@
                  label: Commons.I18n.t("power.batteryHealth")
                  value: root.reading(root.batteryInfo.health)
                }
