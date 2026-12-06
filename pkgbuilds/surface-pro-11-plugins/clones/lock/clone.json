@@ -2,5 +2,5 @@
   "source": "omarchy.lock",
   "id": "surface-pro-11.lock",
   "name": "Lock Screen",
-  "description": "Quickshell session lock with password, fingerprint and IR face unlock (Facelock) PAM flows"
+  "description": "Quickshell session lock with password, fingerprint and IR face unlock (Facelock) PAM flows, and a screensaver drawn on the lock surface"
 }
