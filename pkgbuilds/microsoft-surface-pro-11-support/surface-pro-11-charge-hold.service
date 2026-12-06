@@ -1,0 +1,36 @@
+[Unit]
+Description=Keep the Surface EC's charge hold out of the way of the Linux charge limit
+Documentation=file:///usr/share/doc/microsoft-surface-pro-11-support/README.md
+ConditionFirmware=device-tree-compatible(microsoft,denali)
+# Only where the Surface Aggregator (the EC link) is up.
+ConditionPathIsDirectory=/sys/bus/surface_aggregator/devices
+# Also run after resume: a hold can start while the machine sleeps.
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+# The EC's request interface; a client of surface_aggregator, not the core.
+# "+" runs it outside the sandbox below, which forbids loading modules.
+ExecStartPre=+/usr/bin/modprobe -q surface_aggregator_cdev
+ExecStart=/usr/lib/surface-pro-11-support/surface-pro-11-charge-hold keep
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Keep the Surface EC's own charge limit out of the way of Linux's.
+
+Windows' Surface app has Smart Charging ("adaptive charging"): the Surface EC
+learns when the machine sits on the charger and then holds the battery at 80%.
+The hold lives in the EC, above the battery manager that Linux and UPower
+drive, so after a Windows boot Omarchy's charge limit and "Top up once" can
+stop at 80% with nothing on the Linux side to explain it.
+
+The Surface app's "off" puts the EC in "unlimited" charge mode for 24 hours.
+This does the same, and renews it: run at boot, every 12 hours and after
+resume, it keeps the EC unlimited so that only the Linux limit applies, and it
+releases a hold that is already on (the same request the app sends).
+
+  surface-pro-11-charge-hold [keep]   set unlimited for 24 h; release a hold if one is on
+  surface-pro-11-charge-hold status   show the EC's charge mode and hold
+  surface-pro-11-charge-hold release  release a hold, as the Surface app does
+
+The requests (Surface EC over the Surface Aggregator, /dev/surface/aggregator):
+  charge mode    get target category 2 command 0x09, set 2/0x0a
+  hold status    1/0x41, a 16-bit field; the hold is on when bits 0x0440 are
+  release        1/0x43, reply 0 released, 1 counting down, 2 not on
+SURFACE_PRO_11_EC_FAKE=<json file> talks to a fake EC kept in that file (tests).
+"""
+import ctypes
+import fcntl
+import json
+import os
+import struct
+import sys
+import time
+
+DEVICE = "/dev/surface/aggregator"
+# _IOWR(0xA5, 1, struct ssam_cdev_request): 40 bytes
+SSAM_CDEV_REQUEST = 0xC028A501
+FLAG_HAS_RESPONSE = 0x01
+
+TC_SAM, TC_BAT, TID = 0x01, 0x02, 0x01
+CID_GET_MODE, CID_SET_MODE = 0x09, 0x0A
+CID_HOLD_STATUS, CID_RELEASE = 0x41, 0x43
+HOLD_BITS = 0x0440
+MODE_ADAPTIVE, MODE_LIMIT, MODE_UNLIMITED = 0, 1, 2
+MODES = {MODE_ADAPTIVE: "adaptive", MODE_LIMIT: "limit", MODE_UNLIMITED: "unlimited"}
+UNLIMITED_SECONDS = 86400  # what the Surface app sends
+RELEASE_RESULTS = {0: "released", 1: "counting down, cannot release yet", 2: "no hold to release"}
+# The only requests this tool sends.
+ALLOWED = {(TC_BAT, CID_GET_MODE), (TC_BAT, CID_SET_MODE),
+           (TC_SAM, CID_HOLD_STATUS), (TC_SAM, CID_RELEASE)}
+
+
+class Buf(ctypes.LittleEndianStructure):
+    _layout_ = "ms"
+    _pack_ = 1
+    _fields_ = [("data", ctypes.c_uint64), ("length", ctypes.c_uint16),
+                ("pad", ctypes.c_uint8 * 6)]
+
+
+class Request(ctypes.LittleEndianStructure):
+    _layout_ = "ms"
+    _pack_ = 1
+    _fields_ = [("target_category", ctypes.c_uint8), ("target_id", ctypes.c_uint8),
+                ("command_id", ctypes.c_uint8), ("instance_id", ctypes.c_uint8),
+                ("flags", ctypes.c_uint16), ("status", ctypes.c_int16),
+                ("payload", Buf), ("response", Buf)]
+
+
+class EC:
+    def __init__(self):
+        self.dev = open(DEVICE, "rb", buffering=0)
+
+    def request(self, tc, cid, payload=b""):
+        assert (tc, cid) in ALLOWED
+        pbuf = ctypes.create_string_buffer(payload, len(payload)) if payload else None
+        resp = ctypes.create_string_buffer(64)
+        rq = Request(tc, TID, cid, 0, FLAG_HAS_RESPONSE, 0)
+        if pbuf is not None:
+            rq.payload.data = ctypes.addressof(pbuf)
+            rq.payload.length = len(payload)
+        rq.response.data = ctypes.addressof(resp)
+        rq.response.length = len(resp)
+        fcntl.ioctl(self.dev.fileno(), SSAM_CDEV_REQUEST, rq)
+        if rq.status:
+            raise OSError(f"the EC refused request {tc:#04x}/{cid:#04x} (status {rq.status})")
+        return resp.raw[:rq.response.length]
+
+
+class FakeEC:
+    """The EC's charge mode and hold, kept in a JSON file, for the tests."""
+
+    def __init__(self, path):
+        self.path = path
+        with open(path) as f:
+            self.state = json.load(f)
+        self.state.setdefault("sent", [])
+
+    def save(self):
+        with open(self.path, "w") as f:
+            json.dump(self.state, f)
+
+    def request(self, tc, cid, payload=b""):
+        assert (tc, cid) in ALLOWED
+        s = self.state
+        s["sent"].append(f"{tc:02x}/{cid:02x} {payload.hex()}".strip())
+        try:
+            if (tc, cid) == (TC_BAT, CID_GET_MODE):
+                return struct.pack("<IBBI", 3, s["mode"], s["previous"], s["setting"])
+            if (tc, cid) == (TC_SAM, CID_HOLD_STATUS):
+                return struct.pack("<H", s["hold"])
+            if (tc, cid) == (TC_BAT, CID_SET_MODE):
+                if s.get("refuse"):
+                    return b"\x03"
+                mode, setting = struct.unpack("<BI", payload)
+                if mode != s["mode"]:
+                    s["previous"] = s["mode"]
+                s["mode"], s["setting"] = mode, setting
+                return b"\x00"
+            if (tc, cid) == (TC_SAM, CID_RELEASE):
+                result = s.get("release_result", 0 if s["hold"] & HOLD_BITS else 2)
+                if result == 0:
+                    s["hold"] = 0
+                return struct.pack("<I", result)
+        finally:
+            self.save()
+        raise OSError("unknown request")
+
+
+def read_mode(ec):
+    reply = ec.request(TC_BAT, CID_GET_MODE)
+    if len(reply) < 10:
+        raise ValueError(f"charge mode reply too short: {len(reply)} bytes")
+    _, current, previous, setting = struct.unpack_from("<IBBI", reply)
+    return current, previous, setting
+
+
+def hold_on(ec):
+    reply = ec.request(TC_SAM, CID_HOLD_STATUS)
+    if len(reply) < 2:
+        raise ValueError(f"hold status reply too short: {len(reply)} bytes")
+    return bool(struct.unpack_from("<H", reply)[0] & HOLD_BITS)
+
+
+def describe(current, previous, setting):
+    text = MODES.get(current, f"mode {current}")
+    if current == MODE_UNLIMITED:
+        text += f", {setting // 3600} h {setting % 3600 // 60} min left"
+    elif current == MODE_LIMIT:
+        text += f" at {setting & 0xFF}%"
+    return f"{text} (then {MODES.get(previous, previous)})" if current == MODE_UNLIMITED else text
+
+
+def release(ec):
+    reply = ec.request(TC_SAM, CID_RELEASE)
+    if len(reply) < 4:
+        raise ValueError(f"release reply too short: {len(reply)} bytes")
+    result = struct.unpack_from("<I", reply)[0]
+    print(f"surface-pro-11-charge-hold: release: {RELEASE_RESULTS.get(result, f'result {result}')}")
+    return result in (0, 2)
+
+
+def keep(ec):
+    payload = struct.pack("<BI", MODE_UNLIMITED, UNLIMITED_SECONDS)
+    reply = ec.request(TC_BAT, CID_SET_MODE, payload)
+    if reply[:1] != b"\x00":
+        print(f"surface-pro-11-charge-hold: the EC did not take unlimited mode (reply {reply.hex()})",
+              file=sys.stderr)
+        return False
+    current, previous, setting = read_mode(ec)
+    print(f"surface-pro-11-charge-hold: EC charge mode {describe(current, previous, setting)}")
+    if hold_on(ec):
+        print("surface-pro-11-charge-hold: the EC is holding the battery; releasing it")
+        return release(ec)
+    return True
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "keep"
+    if action not in ("keep", "status", "release"):
+        sys.exit(__doc__)
+    fake = os.environ.get("SURFACE_PRO_11_EC_FAKE")
+    # Right after resume the EC link can still be coming back.
+    for attempt in range(5):
+        try:
+            ec = FakeEC(fake) if fake else EC()
+            if action == "status":
+                current, previous, setting = read_mode(ec)
+                hold = "on" if hold_on(ec) else "off"
+                print(f"charge mode: {describe(current, previous, setting)}\nhold: {hold}")
+                return 0
+            if action == "release":
+                return 0 if release(ec) else 1
+            return 0 if keep(ec) else 1
+        except (OSError, ValueError) as e:
+            if fake or attempt == 4:
+                print(f"surface-pro-11-charge-hold: {e}", file=sys.stderr)
+                return 1
+            time.sleep(2)
+    return 1
+
+
+sys.exit(main())

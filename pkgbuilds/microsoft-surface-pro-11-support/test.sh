@@ -92,8 +92,14 @@ thresholds 60 90
 [[ $(charge_sleep denali-lcd post suspend) == *"restored start=60 end=90" ]] ||
   fail "the charge hook also restores the thresholds on the Surface Pro 11 LCD"
 [[ -z $(charge_sleep denali pre suspend) ]] || fail "the charge hook acts only after resume"
-! grep -l 'charge' "$package_dir"/*.service >/dev/null 2>&1 ||
-  fail "no boot-time service imposes a charge window"
+# The EC charge hold service only takes the EC's own limit out of the way;
+# the Linux charge window stays UPower's and Omarchy's.
+for unit in "$package_dir"/*.service; do
+  [[ $unit == */surface-pro-11-charge-hold.service ]] && continue
+  ! grep -q 'charge' "$unit" || fail "no boot-time service imposes a charge window ($unit)"
+done
+! grep -q 'charge_control' "$package_dir/surface-pro-11-charge-hold" ||
+  fail "the charge hold service never sets the Linux charge window"
 
 # Pen: iptsd is stopped before sleep and a fresh process started after resume.
 cat >"$bin/systemctl" <<'STUB'
@@ -574,6 +580,51 @@ head -c 20 "$scratch/bix-148" >"$scratch/bix-short"
 battery_info "$scratch/bix-short" 2>/dev/null && fail "a short EC reply is an error"
 grep -q 'timers.target.wants/surface-pro-11-battery-info.timer' "$package_dir/PKGBUILD" ||
   fail "the cycle count timer is enabled by the package"
+
+# The EC's own charge hold (Windows' Smart Charging), against a fake EC.
+charge_hold() { SURFACE_PRO_11_EC_FAKE="$scratch/ec.json" python "$package_dir/surface-pro-11-charge-hold" "$@"; }
+fake_ec() { printf '%s\n' "$1" >"$scratch/ec.json"; }
+ec_field() { python -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$scratch/ec.json" "$1"; }
+ec_sent() { python -c 'import json, sys; print(";".join(json.load(open(sys.argv[1]))["sent"]))' "$scratch/ec.json"; }
+
+fake_ec '{"mode": 0, "previous": 0, "setting": 0, "hold": 1088}'
+charge_hold keep >/dev/null || fail "keep succeeds against an EC holding in adaptive mode"
+[[ $(ec_field mode) == 2 && $(ec_field setting) == 86400 && $(ec_field previous) == 0 ]] ||
+  fail "keep puts the EC in unlimited mode for 24 hours"
+[[ $(ec_sent) == "02/0a 0280510100;02/09;01/41;01/43" ]] ||
+  fail "keep sends the Surface app's own bytes, then releases the hold it finds (sent: $(ec_sent))"
+[[ $(ec_field hold) == 0 ]] || fail "the hold is released"
+
+fake_ec '{"mode": 2, "previous": 0, "setting": 3600, "hold": 0}'
+charge_hold keep >/dev/null || fail "keep succeeds when the EC is already unlimited"
+[[ $(ec_field setting) == 86400 ]] || fail "keep renews unlimited mode to a full 24 hours"
+[[ $(ec_sent) == "02/0a 0280510100;02/09;01/41" ]] ||
+  fail "with no hold on, keep sends no release (sent: $(ec_sent))"
+
+fake_ec '{"mode": 0, "previous": 0, "setting": 0, "hold": 1088, "refuse": true}'
+charge_hold keep >/dev/null 2>&1 && fail "keep fails when the EC refuses unlimited mode"
+[[ $(ec_sent) == "02/0a 0280510100" ]] || fail "after a refusal keep sends nothing more (sent: $(ec_sent))"
+
+fake_ec '{"mode": 2, "previous": 0, "setting": 86400, "hold": 1024, "release_result": 1}'
+charge_hold keep >/dev/null && fail "keep fails when the hold is still counting down"
+
+fake_ec '{"mode": 2, "previous": 0, "setting": 86340, "hold": 0}'
+[[ $(charge_hold status) == $'charge mode: unlimited, 23 h 59 min left (then adaptive)\nhold: off' ]] ||
+  fail "status shows the EC's mode and hold"
+[[ $(ec_sent) == "02/09;01/41" ]] || fail "status only reads (sent: $(ec_sent))"
+charge_hold bogus >/dev/null 2>&1 && fail "an unknown action is an error"
+
+for target in multi-user suspend hibernate hybrid-sleep suspend-then-hibernate; do
+  grep -q "\$target.target.wants/surface-pro-11-charge-hold.service" "$package_dir/PKGBUILD" ||
+    fail "the charge hold service is enabled for its targets"
+done
+grep -q 'for target in multi-user suspend hibernate hybrid-sleep suspend-then-hibernate' "$package_dir/PKGBUILD" ||
+  fail "the charge hold service runs at boot and after every kind of resume"
+grep -q 'timers.target.wants/surface-pro-11-charge-hold.timer' "$package_dir/PKGBUILD" ||
+  fail "the charge hold timer is enabled by the package"
+grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' \
+  "$package_dir/surface-pro-11-charge-hold.service" ||
+  fail "surface-pro-11-charge-hold runs only on the Surface Pro 11"
 
 grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' \
   "$package_dir/surface-pro-11-battery-info.service" ||

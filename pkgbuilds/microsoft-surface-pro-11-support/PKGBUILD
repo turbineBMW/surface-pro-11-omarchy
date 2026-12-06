@@ -5,7 +5,7 @@
 
 pkgname=microsoft-surface-pro-11-support
 pkgver=1
-pkgrel=9.1
+pkgrel=9.2
 pkgdesc="Hardware support for the Microsoft Surface Pro 11 (Snapdragon X Elite and X Plus) not yet carried upstream"
 arch=('aarch64')
 # Qualcomm-only: the pacman platform guard keeps it off other hardware.
@@ -54,6 +54,9 @@ source=(
   'surface-pro-11-battery-info'
   'surface-pro-11-battery-info.service'
   'surface-pro-11-battery-info.timer'
+  'surface-pro-11-charge-hold'
+  'surface-pro-11-charge-hold.service'
+  'surface-pro-11-charge-hold.timer'
   'omarchy-menu.jsonc'
   '50-surface-pro-11-psr.conf'
   '70-surface-pro-11-flex-keyboard.rules'
@@ -86,11 +89,14 @@ sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
             '172f701111cc9ae5f865411fb6d38beec5f6b1bea7e62ce08dba47aa014fe7e2'
             '79346a90c464a7bfb172f88b72f622fb3cfc78fdb0564fe65dbfb6df106e52d2'
             'e9f9db9d461ffde45d8b0bf06b811830890872f8fb87796c1b354b36378e9529'
+            'd40501a5747ac09526999d5cf436e1c970509f6f2d8f19cb2208468fe2fa22ed'
+            'c4ddbfa09d3b218264a3457948fb3f9678edcb2a2b8bf3f7c0d7ad3d96003051'
+            '2fbc96159ca324c59e7eb672ad18ee1fe073dc5c824594238a361c54b62bfabd'
             '3b80b8aacee78343a99abf2a8dad34382236cf8f33d2d7f9cdefe1e8b546b602'
             '755d6e4e6106247a4883252dabd5afa72ed3f871a5b45d31b0e9a83b4fa6e60b'
             '16117bf87eff67463962e1de50799e1dd05baa8b39746cf1b93f2f445bb7c84f'
             'eb703cfc8e06210e1340c3272c0da6a0426f525fa0f49935b69b8b9e1546e7f4'
-            '35c7bb7de250a471f0b8097ad655d84e94fb1b8c60f82cee96d32aad6829a544'
+            '3bec2b776b2573ce2df696378d6d2f433e9620bf981ce0642376cfa790a9b23d'
             'f74f925ccd6fc2f4b9bdf7682f6927a64809c8668e8232997c541cc6f992787b')
 
 # The Surface reports generic WCN7850 identifiers (subsystem 17cb:1107,
@@ -184,6 +190,22 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/system/timers.target.wants"
   ln -s ../surface-pro-11-battery-info.timer \
     "$pkgdir/usr/lib/systemd/system/timers.target.wants/surface-pro-11-battery-info.timer"
+
+  # Windows' Smart Charging holds the battery at 80% in the Surface EC, above
+  # the Linux limit. Keep the EC in unlimited mode (renewed at boot, after
+  # resume and every 12 hours) and release a hold that is on. Opt out with
+  # systemctl mask surface-pro-11-charge-hold.service.
+  install -Dm755 surface-pro-11-charge-hold "$pkgdir$_libdir/surface-pro-11-charge-hold"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" \
+    surface-pro-11-charge-hold.service surface-pro-11-charge-hold.timer
+  ln -s ../surface-pro-11-charge-hold.timer \
+    "$pkgdir/usr/lib/systemd/system/timers.target.wants/surface-pro-11-charge-hold.timer"
+  local target
+  for target in multi-user suspend hibernate hybrid-sleep suspend-then-hibernate; do
+    install -d "$pkgdir/usr/lib/systemd/system/$target.target.wants"
+    ln -s ../surface-pro-11-charge-hold.service \
+      "$pkgdir/usr/lib/systemd/system/$target.target.wants/surface-pro-11-charge-hold.service"
+  done
 
   install -Dm644 README.package.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

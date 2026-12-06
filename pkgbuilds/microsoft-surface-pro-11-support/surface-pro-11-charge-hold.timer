@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew the Surface EC's unlimited charge mode twice a day
+
+[Timer]
+# The EC's unlimited mode lasts 24 hours; renew well before it runs out.
+OnUnitActiveSec=12h
+# Count from boot too, should the service not have run yet.
+OnBootSec=12h
+
+[Install]
+WantedBy=timers.target
