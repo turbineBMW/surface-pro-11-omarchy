@@ -1,19 +1,26 @@
 --- a/Service.qml
 +++ b/Service.qml
-@@ -25,6 +25,28 @@
+@@ -25,6 +25,35 @@
    property bool fingerprintAuthenticating: false
    property bool passwordPamConfigured: false
    property bool fingerprintConfigured: false
 +  // Face unlock (Facelock) runs in its own PAM context, beside password and
-+  // fingerprint. Scans start by themselves when the lock goes secure, on a
-+  // wake and after a resume, at most faceAutoLimit times each, so an empty
-+  // desk does not keep the panel lit and the IR emitter on. An empty Enter
-+  // starts one more scan whenever asked.
++  // fingerprint. Scans start by themselves on a wake and after a resume, at
++  // most faceAutoLimit times each, so an empty desk does not keep the panel
++  // lit and the IR emitter on. An empty Enter starts one more scan whenever
++  // asked.
 +  property bool faceConfigured: false
 +  property bool faceAuthenticating: false
 +  property bool faceExplicit: false
 +  property int faceAutoAttempts: 0
 +  readonly property int faceAutoLimit: 3
++  // Locking holds the automatic scans back, so the face still in front of
++  // the camera does not unlock the screen it just locked. The hold lifts once
++  // the lock has gone dark and is woken (screensaver dismissed, blanked panel
++  // lit again) or after a resume from suspend. An empty Enter scans anyway.
++  property bool faceHold: false
++  // The screensaver or a blank has covered the lock since it was last woken.
++  property bool lockDarkened: false
 +  // The screensaver is drawn on the lock surface (ScreensaverView), so the
 +  // idle service can lock straight onto it. Shown when the idle service asks,
 +  // and again whenever the woken lock screen sits untouched; it gives way to
@@ -29,7 +36,7 @@
    property int fingerprintUnreachedStreak: 0
    property bool fingerprintAttemptReachedDevice: false
    property bool fingerprintAttemptFastError: false
-@@ -78,7 +100,7 @@
+@@ -78,7 +107,7 @@
    function currentlyLocked() {
      return lockRequested || sessionLock.locked || sessionLock.secure
    }
@@ -38,7 +45,7 @@
    // A prompt clears the unavailable notice before the attempt finishes.
    readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
  
-@@ -199,6 +221,7 @@
+@@ -199,6 +228,7 @@
    }
  
    function resetAuthenticationState() {
@@ -46,7 +53,7 @@
      enteredPassword = ""
      pendingPassword = ""
      failureMessage = ""
-@@ -220,6 +243,11 @@
+@@ -220,6 +250,11 @@
      fingerprintResumeTimer.stop()
      if (passwordPam.active) passwordPam.abort()
      if (fingerprintPam.active) fingerprintPam.abort()
@@ -58,7 +65,16 @@
    }
  
    function beginLock() {
-@@ -237,6 +265,7 @@
+@@ -230,6 +265,8 @@
+ 
+     resetAuthenticationState()
+     lockRequested = true
++    faceHold = true
++    lockDarkened = false
+     armBlankTimer()
+     logEvent("lock-requested")
+     queueSessionLock()
+@@ -237,6 +274,7 @@
      Qt.callLater(function() {
        root.refreshBackground()
        root.refreshFingerprintStatus()
@@ -66,7 +82,16 @@
      })
  
      return true
-@@ -255,6 +284,8 @@
+@@ -247,6 +285,8 @@
+ 
+     lockRequested = false
+     pendingSessionLock = false
++    faceHold = false
++    lockDarkened = false
+     sessionLockStabilizeTimer.stop()
+     pendingSessionLockTimer.stop()
+     resetAuthenticationState()
+@@ -255,6 +295,8 @@
      syncSessionLocked()
      logEvent("unlocked")
      runWake()
@@ -75,7 +100,15 @@
    }
  
    function armBlankTimer(delayMs) {
-@@ -412,6 +443,127 @@
+@@ -371,6 +413,7 @@
+   }
+ 
+   function runBlank() {
++    if (lockRequested) lockDarkened = true
+     pauseFingerprint()
+     if (!blankProcess.running) blankProcess.running = true
+   }
+@@ -412,6 +455,140 @@
      runWake()
    }
  
@@ -90,6 +123,7 @@
 +    faceExplicit = false
 +    if (!screensaverActive) logEvent("screensaver-on: " + (reason || "requested"))
 +    screensaverActive = true
++    lockDarkened = true
 +    return true
 +  }
 +
@@ -122,7 +156,12 @@
 +  }
 +
 +  // Input on the lock: back to the lock screen with a fresh set of face scans.
++  // Input on a lock that has not gone dark yet leaves the lock hold in place.
 +  function wakeLock() {
++    if (lockDarkened) {
++      lockDarkened = false
++      releaseFaceHold("wake")
++    }
 +    hideScreensaver("input")
 +    runWake()
 +    wakeFace()
@@ -155,8 +194,15 @@
 +    if (!faceCheckProc.running) faceCheckProc.running = true
 +  }
 +
++  function releaseFaceHold(reason) {
++    if (!faceHold) return
++    faceHold = false
++    logEvent("face-hold-off: " + reason)
++  }
++
 +  function startFace(explicit) {
 +    if (!lockRequested || !sessionLock.secure || !faceConfigured) return
++    if (!explicit && faceHold) return
 +    // No automatic scans under the screensaver: the IR emitter would run
 +    // for nobody. Input wakes the lock and starts a fresh set.
 +    if (!explicit && screensaverActive) return
@@ -203,7 +249,7 @@
    function startFingerprint() {
      if (!lockRequested || !sessionLock.secure || !fingerprintConfigured || fingerprintPaused) return
      if (fingerprintPam.active || fingerprintAuthenticating) return
-@@ -497,10 +649,12 @@
+@@ -497,10 +674,12 @@
      onSecureStateChanged: {
        root.logEvent("secure=" + secure)
        if (secure) {
@@ -216,7 +262,7 @@
        }
      }
  
-@@ -542,6 +696,8 @@
+@@ -542,6 +721,8 @@
          wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
          fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
          fingerprintUnavailable: root.fingerprintUnavailable
@@ -225,7 +271,7 @@
          authenticatingPassword: root.authenticatingPassword
          failureMessage: root.failureMessage
          failedAttempts: root.failedAttempts
-@@ -550,20 +706,58 @@
+@@ -550,10 +731,48 @@
          passwordText: root.enteredPassword
          onPasswordTextEdited: function(password) { root.enteredPassword = password }
          onSubmitPassword: function(password) { root.submitPassword(password) }
@@ -239,11 +285,11 @@
 +        anchors.fill: parent
 +        active: root.screensaverActive
 +        onDismissRequested: root.wakeLock()
-       }
- 
-     }
-   }
- 
++      }
++
++    }
++  }
++
 +  Variants {
 +    model: Quickshell.screens
 +
@@ -263,8 +309,8 @@
 +        anchors.fill: parent
 +        active: root.idleScreensaver
 +        onDismissRequested: root.dismissIdleScreensaver()
-+      }
-+
+       }
+ 
 +      Item {
 +        focus: true
 +        Keys.onPressed: function(event) {
@@ -272,12 +318,10 @@
 +          event.accepted = true
 +        }
 +      }
-+    }
-+  }
-+
-   PanelWindow {
-     id: previewWindow
-     // Right-to-left languages read this window mirrored.
+     }
+   }
+ 
+@@ -563,7 +782,7 @@
      Binding { target: previewWindow.contentItem; property: "LayoutMirroring.enabled"; value: Commons.I18n.rightToLeft }
      Binding { target: previewWindow.contentItem; property: "LayoutMirroring.childrenInherit"; value: true }
  
@@ -286,7 +330,7 @@
      anchors { top: true; bottom: true; left: true; right: true }
      color: "transparent"
      WlrLayershell.namespace: "omarchy-lock-preview"
-@@ -581,6 +775,8 @@
+@@ -581,6 +800,8 @@
        wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
        fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
        fingerprintUnavailable: root.fingerprintUnavailable
@@ -295,7 +339,7 @@
        authenticatingPassword: false
        failureMessage: ""
        failedAttempts: 0
-@@ -589,10 +785,25 @@
+@@ -589,10 +810,25 @@
        passwordText: ""
      }
  
@@ -322,7 +366,7 @@
      }
    }
  
-@@ -643,6 +854,62 @@
+@@ -643,6 +879,67 @@
      }
    }
  
@@ -348,13 +392,15 @@
 +  }
 +
 +  // A resume can light the panel with no input to wake the lock (opening the
-+  // lid), so a jump in the wall clock starts a fresh set of scans. A scan the
-+  // suspend cut off may be orphaned with the camera, so it is dropped first.
++  // lid), so a jump in the wall clock lifts the lock hold and starts a fresh
++  // set of scans. A scan the suspend cut off may be orphaned with the camera,
++  // so it is dropped first. It watches before Facelock is confirmed, so a
++  // suspend right after the lock still lifts the hold.
 +  Timer {
 +    id: faceSleepWatch
 +    interval: 1000
 +    repeat: true
-+    running: root.lockRequested && root.faceConfigured
++    running: root.lockRequested
 +    property double lastTickMs: 0
 +    onRunningChanged: lastTickMs = Date.now()
 +    onTriggered: {
@@ -362,6 +408,9 @@
 +      var slept = FingerprintModel.spannedSleep(now - lastTickMs, interval)
 +      lastTickMs = now
 +      if (!slept) return
++      root.lockDarkened = false
++      root.releaseFaceHold("resume")
++      if (!root.faceConfigured) return
 +      if (facePam.active) facePam.abort()
 +      root.faceAuthenticating = false
 +      root.faceExplicit = false
@@ -385,7 +434,7 @@
    // The desktop background service already decodes and caches still wallpapers
    // per output at physical screen size. Sharing that cache entry per output
    // avoids decoding the wallpaper twice at startup and on theme changes, and
-@@ -851,6 +1118,11 @@
+@@ -851,6 +1148,11 @@
      command: ["bash", "-c", "omarchy-brightness-keyboard off; omarchy-brightness-display off"]
    }
  
@@ -397,7 +446,7 @@
    Timer {
      id: idleBlankTimer
      readonly property int idleMs: 5000
-@@ -869,10 +1141,10 @@
+@@ -869,10 +1171,10 @@
          root.armBlankTimer(resumeMs)
          return
        }
@@ -412,7 +461,7 @@
      }
    }
  
-@@ -886,7 +1158,8 @@
+@@ -886,7 +1188,8 @@
      timeout: idleBlankTimer.idleMs / 1000
      respectInhibitors: false
      onIsIdleChanged: {
@@ -422,7 +471,7 @@
      }
    }
  
-@@ -946,6 +1219,23 @@
+@@ -946,6 +1249,23 @@
      else armBlankTimer()
    }
  
@@ -446,7 +495,7 @@
    FileView {
      path: "/etc/pam.d/omarchy-lock-password"
      watchChanges: true
-@@ -970,6 +1260,7 @@
+@@ -970,6 +1290,7 @@
      knownScreenCount = realScreenCount()
      refreshBackground()
      refreshFingerprintStatus()
@@ -454,20 +503,21 @@
      checkStrandedLock()
    }
  
-@@ -1005,6 +1296,12 @@
+@@ -1005,6 +1326,13 @@
          passwordPam: root.passwordPamConfigured,
          fingerprint: root.fingerprintConfigured,
          fingerprintUnavailable: root.fingerprintUnavailable,
 +        face: root.faceConfigured,
 +        faceAuthenticating: root.faceAuthenticating,
 +        faceAutoAttempts: root.faceAutoAttempts,
++        faceHold: root.faceHold,
 +        screensaver: root.screensaverActive,
 +        idleScreensaver: root.idleScreensaver,
 +        screensaverDisabled: root.screensaverDisabled,
          authenticating: root.authenticating,
          lastEvent: root.lastEvent,
          lastEventAt: root.lastEventAt
-@@ -1014,12 +1311,56 @@
+@@ -1014,12 +1342,56 @@
      function preview(): string {
        root.refreshBackground()
        root.refreshFingerprintStatus()
