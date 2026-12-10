@@ -9,7 +9,7 @@
 pkgbase=linux-omarchy-aarch64
 _kernel=linux-omarchy
 pkgver=7.3.6
-pkgrel=40.1
+pkgrel=40.2
 # NVIDIA's open kernel modules ship prebuilt as $_kernel-nvidia-open, built in
 # this recipe so every kernel lands with modules for it and nobody compiles
 # them through DKMS on a kernel update. Keep this version and the patches in
@@ -849,6 +849,8 @@ source=(
   3056-drm-msm-a8xx-Add-missing-preempt_record_size.patch
   3057-drm-msm-Fix-GMEM_BASE-on-a8xx.patch
   3058-drm-msm-a8xx-Add-speed-bin-193-for-Kalambo-X2P-42-100.patch
+  3060-ASoC-codecs-wsa884x-fix-PA-volume-TLV-scale.patch
+  3061-ASoC-qcom-x1e80100-raise-SP11-PA-volume-cap-to-15-dB.patch
   # xpadneo module, built against this kernel for $_kernel-xpadneo.
   xpadneo-${_xpadneover}.tar.gz::https://github.com/atar-axis/xpadneo/archive/v${_xpadneover}.tar.gz
 )
@@ -1696,6 +1698,8 @@ sha256sums=('8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723'
             '1b184f7d87d94d634a25c2b8a93086ff851de6acbfa9b56fd4daa2fb96101c8f'
             '52690c0bfe2c0b2614db3294470d57431c7bb5db7ad848f9fa5904fa61d3f4ce'
             '6ae9bad374fb01224dc1936fa9f8662fbd6f51882e260eaacee83e9ad96e3d5b'
+            'cb3404b74f9aaae19c2608360f6ef3873bfe26fa9d1b386dfc3394b20ecc2a43'
+            '2a9e69310bd933515baa2de8ab110e24d4b09e167a70b44c20f33f170ec64a34'
             '084c1ef57b4567c54cb4e4c01c9ae47b180c59a001457ad1e0ed574fdd09b59b')
 sha256sums_aarch64=('7cbc3eef96e56f12c358006de4b949762cda84ca7522c9a0f4e2a07fb8a8653b')
 b2sums=('78da05b71d4fb975d759e7e9f74917531fc06b0740cdf9eab69b1d7b838d6a0cc19a087a629bb41eb4ae77f9ca745cd309e4d90911e4b74347016a059b3fac02'
@@ -2536,6 +2540,8 @@ b2sums=('78da05b71d4fb975d759e7e9f74917531fc06b0740cdf9eab69b1d7b838d6a0cc19a087
         '0d6a5e2a8ace5103abb64a78543d1c4a75262d7eb0fc69a3c673b94787be19d85a72e91cde861ea0583ec5a085bab7604194238021fca91cf9ed2a55c2c46518'
         'ab4793ff05c9b6dfff4614cb5f05c7ea3f43f2e9e5b973ac87676c0b20791a9d4bebe6464587a05db10c85fb36f834febcaada154566303c356a6c2ee13b1289'
         '3a5bb66940cb5366bcf8b10f4c1588189514b27c8d8d3d93d0abd9c2cea718931a75f1b749ddb7de99737dbcbd92d0d245d168517d6b65415e4bdf68919fd19e'
+        'b889d2461d9e5b813e7c619a9b5f55851faeb5411f527c37f12373ef501716b339381d247540b2ee0357a2a13d9e00855458f723f2a2b1a9ab573593c9ee4b63'
+        'edefb3fce48cbb0e63ee6cb05a3d867e00729cd651d2e6c87347488ac19861243c5987a267298dd5259c4d37bc9c2fbd40e88b937031f453905fe93e1327c9b6'
         'b980c98a92c64dafd459ac98783d2cc2bf4a4af2fef6e72dc89adac0bf304c1c6a1449a40639b4dc75d0ae4733d4d98f6a28d70d992d07053514a04862ddcb25')
 b2sums_aarch64=('fc15c03d97766b0551c54446b5f04409ae2165e827ec38fadfad6ff1e5e78ff54d0e54ffe2efb0b9077e2c5ebe40dd7f3bf5c82325382a93d0262d6aa8933e7a')
 
