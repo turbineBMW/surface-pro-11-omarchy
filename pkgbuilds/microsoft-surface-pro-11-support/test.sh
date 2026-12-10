@@ -450,6 +450,14 @@ conf = open(sys.argv[1]).read()
 rule = re.search(r'device\.name = "alsa_card\.platform-sound".*?update-props = \{(.*?)\}', conf, re.S)
 sys.exit(0 if rule and re.search(r'device\.routes\.default-sink-volume = 1\.0\b', rule.group(1)) else 1)
 CHECK
+grep -q "name='SpkrLeft PA Volume' 27" "$package_dir/Surface11-HiFi.conf" &&
+  grep -q "name='SpkrRight PA Volume' 27" "$package_dir/Surface11-HiFi.conf" ||
+  fail "the speaker UCM sets the +15 dB (27) WSA884x PA ceiling"
+grep -q 'name = thermal  plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"' \
+  "$package_dir/50-surface-pro-11-speakers.conf" &&
+  grep -q 'output = "mix_l:Out" input = "thermal:in_l"' "$package_dir/50-surface-pro-11-speakers.conf" &&
+  grep -q 'output = "thermal:out_l" input = "limout:in_l"' "$package_dir/50-surface-pro-11-speakers.conf" ||
+  fail "the speaker filter chain includes the slow RMS thermal governor before limout"
 for unit in surface-pro-11-flex-autopair surface-pro-11-flex-reconnect; do
   grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' "$package_dir/$unit.service" ||
     fail "$unit runs only on the Surface Pro 11"

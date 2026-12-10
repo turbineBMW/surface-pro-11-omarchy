@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Wed, 9 Dec 2026 19:00:00 -0500
+Subject: [PATCH] ASoC: codecs: wsa884x: fix PA Volume TLV scale for inverted
+ 0..31 range
+
+The "PA Volume" control uses SOC_SINGLE_RANGE_TLV over 0..0x1f with
+invert=1, so ALSA value v writes CSR_GAIN = 31 - v. In enum
+wsa884x_gain, CSR_GAIN 0 is +21 dB (G_21_DB), stepping down by 1.5 dB
+per code to CSR_GAIN 18 = -6 dB (G_M6_DB), with codes 19..31 floored
+at G_MAX_DB (-6 dB or lower).
+
+The existing DECLARE_TLV_DB_SCALE(pa_gain, -900, 150, -900) assumed
+0 = -9 dB, 6 = 0 dB, and 12 = +9 dB — off by 11 steps (16.5 dB) from
+the actual register encoding. As a result, ALSA values 0..12 all wrote
+CSR_GAIN 31..19 (the gain floor), while 0 dB is actually value 17
+(CSR_GAIN 14), +9 dB is value 23 (CSR_GAIN 8), +15 dB is value 27
+(CSR_GAIN 4), and +18 dB is value 29 (CSR_GAIN 2).
+
+Replace pa_gain with SNDRV_CTL_TLVD_DECLARE_DB_RANGE covering the
+floored 0..12 region and the linear 1.5 dB/step 13..31 (-6 dB..+21 dB)
+region so ALSA TLV metadata matches the hardware register map.
+
+Signed-off-by: Brandon Williams <turbine.bmw@gmail.com>
+---
+ sound/soc/codecs/wsa884x.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -2033,7 +2033,10 @@ static const struct snd_soc_dapm_widget wsa884x_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("SPKR", wsa884x_spkr_event),
+ };
+ 
+-static const DECLARE_TLV_DB_SCALE(pa_gain, -900, 150, -900);
++static const SNDRV_CTL_TLVD_DECLARE_DB_RANGE(pa_gain,
++	0, 12, TLV_DB_SCALE_ITEM(-600, 0, 0),
++	13, 31, TLV_DB_SCALE_ITEM(-600, 150, 0),
++);
+ 
+ static const struct snd_kcontrol_new wsa884x_snd_controls[] = {
+ 	SOC_SINGLE_RANGE_TLV("PA Volume", WSA884X_DRE_CTL_1,
+-- 
+2.56.0

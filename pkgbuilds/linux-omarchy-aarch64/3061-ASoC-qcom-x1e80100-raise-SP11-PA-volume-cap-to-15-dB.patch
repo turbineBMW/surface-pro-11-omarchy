@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Wed, 9 Dec 2026 19:01:00 -0500
+Subject: [PATCH] ASoC: qcom: x1e80100: raise Surface Pro 11 PA Volume cap to
+ 27 (+15 dB)
+
+Because WSA884x "PA Volume" is inverted over 0..31 (CSR_GAIN = 31 - val),
+the previous Surface Pro 11 cap of 12 wrote CSR_GAIN = 19 (the gain
+floor), leaving the speakers ~20 dB quieter than Windows (which runs the
+WSA884x at +18 dB, CSR_GAIN = 2 / ALSA value 29, per acdb_cal_0D.acdb).
+
+Raise the Surface Pro 11 (microsoft,denali) PA Volume cap to 27
+(CSR_GAIN = 4, +15.0 dB) — 3 dB (half peak power) below Windows' +18 dB
+ceiling — paired with the PipeWire Dolby excursion/thermal limiter chain
+and the WSA884x 2S/4 ohm OCP/PBR profile until ADSP SPv5 VI-sense
+speaker protection is wired up.
+
+Acoustic sweep on Surface Pro 11 OLED verified +19.8 dB gain over the
+old PA Volume = 12 cap (+14.8 dB over 0 dB at PA Volume = 17) with zero
+amplifier faults.
+
+Signed-off-by: Brandon Williams <turbine.bmw@gmail.com>
+---
+ sound/soc/qcom/x1e80100.c | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -47,12 +47,17 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 		 * to reduce the risk of speaker damage until we have active
+ 		 * speaker protection in place.
+ 		 *
+-		 * The Surface Pro 11 is raised to 0 dB (84) digital and +9 dB
+-		 * (12) PA, the values the upstream UCM sequences for the WSA
+-		 * macro and the wsa884x two-speaker profile request. Upstream's
+-		 * cap left its speakers at roughly half the Windows loudness;
+-		 * its amplifiers' OCP, PBR and thermal protection (the wsa884x
+-		 * 2S/4 ohm profile) are relied on instead.
++		 * On WSA884x, PA Volume is inverted over 0..31 (CSR_GAIN = 31 - val):
++		 * 13 is -6 dB, 17 is 0 dB (G_0_DB), 23 is +9 dB (G_9_DB), 27 is
++		 * +15 dB (G_15_DB), and 29 is +18 dB (G_18_DB, Windows SP11).
++		 * Previous caps of 6 and 12 wrote CSR_GAIN 25 and 19, leaving
++		 * the amplifier stuck at its minimum gain floor.
++		 *
++		 * The Surface Pro 11 is raised to 0 dB (84) digital and +15 dB
++		 * (27) PA — 3 dB below Windows' +18 dB (half the peak power) —
++		 * paired with the PipeWire Dolby excursion/thermal limiter chain
++		 * and the wsa884x 2S/4 ohm OCP/PBR profile until ADSP SPv5
++		 * VI-sense speaker protection is enabled.
+ 		 *
+ 		 * The ASUS Zenbook A16 and Zenbook 14 (UX3480QA) get the 0 dB
+ 		 * digital ceiling only. Their PA Volume does not change the
+@@ -67,7 +72,7 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 		 */
+ 		if (of_machine_is_compatible("microsoft,denali")) {
+ 			digital_max = 84;
+-			pa_max = 12;
++			pa_max = 27;
+ 		} else if (of_machine_is_compatible("asus,zenbook-a16-ux3607oa") ||
+ 			   of_machine_is_compatible("asus,zenbook-14-ux3480qa")) {
+ 			digital_max = 84;
+-- 
+2.56.0
