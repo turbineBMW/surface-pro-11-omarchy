@@ -7,6 +7,7 @@ ConditionPathIsDirectory=/sys/bus/surface_aggregator/devices
 
 [Service]
 Type=oneshot
+TimeoutStartSec=30s
 # The EC's request interface; a client of surface_aggregator, not the core.
 # "+" runs it outside the sandbox below, which forbids loading modules.
 ExecStartPre=+/usr/bin/modprobe -q surface_aggregator_cdev
