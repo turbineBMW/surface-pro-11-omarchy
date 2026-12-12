@@ -52,7 +52,13 @@ for clone in "$share"/clones/*/; do
     case ${file##*/} in
       clone.json) ;;
       *.patch)
-        if ! patch -s -p1 --fuzz=0 -d "$stage" --no-backup-if-mismatch -r - <"$file" >/dev/null; then
+        # Omarchy 4.6.1 nests the battery stats one level deeper than
+        # omarchy-dev. Match both indentations, keeping all context lines.
+        patch_args=()
+        if [[ $source_id == omarchy.power && ${file##*/} == Panel.qml.patch ]]; then
+          patch_args+=(--ignore-whitespace)
+        fi
+        if ! patch -s -p1 --fuzz=0 "${patch_args[@]}" -d "$stage" --no-backup-if-mismatch -r - <"$file" >/dev/null; then
           warn "$id: ${file##*/} no longer applies to Omarchy's $source_id; keeping the previous build"
           failed=true
         fi
