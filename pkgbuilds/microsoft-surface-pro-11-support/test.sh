@@ -468,8 +468,7 @@ done
 # External monitor brightness: the DDC helper and the user service.
 python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$package_dir/ddc-vcp" ||
   fail "ddc-vcp is valid Python"
-bash -n "$package_dir/surface-pro-11-brightness-sync" ||
-  fail "surface-pro-11-brightness-sync is valid Bash"
+python -I "$package_dir/test-brightness.py" || fail "external brightness timing"
 grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' \
   "$package_dir/surface-pro-11-brightness-sync.service" ||
   fail "surface-pro-11-brightness-sync runs only on the Surface Pro 11"
