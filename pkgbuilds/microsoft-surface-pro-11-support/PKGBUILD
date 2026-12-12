@@ -5,7 +5,7 @@
 
 pkgname=microsoft-surface-pro-11-support
 pkgver=1
-pkgrel=9.3
+pkgrel=10.1
 pkgdesc="Hardware support for the Microsoft Surface Pro 11 (Snapdragon X Elite and X Plus) not yet carried upstream"
 arch=('aarch64')
 # Qualcomm-only: the pacman platform guard keeps it off other hardware.
@@ -86,9 +86,9 @@ sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
             '344fd0d09d9b43f0844999fff1f0cd644c136a99d626ae48857a53e813dbda75'
             '569b76f1e47176e65c436843fc2f1edb6bcf3451853278afbe0183c6562f0706'
             'a246dbd4e6138805f2dda9a84729c133e9ab61d822cde2d11ea1b023d499f1d1'
-            '172f701111cc9ae5f865411fb6d38beec5f6b1bea7e62ce08dba47aa014fe7e2'
-            '79346a90c464a7bfb172f88b72f622fb3cfc78fdb0564fe65dbfb6df106e52d2'
-            'e9f9db9d461ffde45d8b0bf06b811830890872f8fb87796c1b354b36378e9529'
+            '6c07748a031ac5fa1278bd84651581a2854789cfc6e0500ef54b19a8ed89fcc0'
+            'c18b07c5e4b9036a199dc2ad2baf7137c8e784b9ad627978f208c5f947239a71'
+            '37bf8edfe603643c517b81e7f4b81ca5a427f373cc04ebea39b3bfbb87831dd5'
             'd40501a5747ac09526999d5cf436e1c970509f6f2d8f19cb2208468fe2fa22ed'
             'c4ddbfa09d3b218264a3457948fb3f9678edcb2a2b8bf3f7c0d7ad3d96003051'
             '2fbc96159ca324c59e7eb672ad18ee1fe073dc5c824594238a361c54b62bfabd'
@@ -96,7 +96,7 @@ sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
             '755d6e4e6106247a4883252dabd5afa72ed3f871a5b45d31b0e9a83b4fa6e60b'
             '16117bf87eff67463962e1de50799e1dd05baa8b39746cf1b93f2f445bb7c84f'
             'eb703cfc8e06210e1340c3272c0da6a0426f525fa0f49935b69b8b9e1546e7f4'
-            '906e51a3ba7783c24d2674748cbea7af392eb71177ef967fd4ef7e27cfb45249'
+            'e679771fd9fb4aff1806fb83c169317d2f050d9238ff54945c3d2a00f0f36d00'
             'f74f925ccd6fc2f4b9bdf7682f6927a64809c8668e8232997c541cc6f992787b')
 
 # The Surface reports generic WCN7850 identifiers (subsystem 17cb:1107,

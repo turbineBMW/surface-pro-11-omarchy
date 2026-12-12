@@ -557,37 +557,60 @@ grep -q '^AttrEventCode=-BTN_RIGHT$' "$package_dir/50-surface-pro-11-flex-keyboa
 grep -q 'usr/share/libinput/50-surface-pro-11-flex-keyboard.quirks' "$package_dir/PKGBUILD" ||
   fail "the touchpad quirk is installed where libinput reads quirks"
 
-# The battery cycle count comes from the EC's _BIX reply: a revision byte, then
-# little-endian u32s (power unit, design, last full, technology, voltage,
-# warning, low, cycle count, ...), 119 bytes as the Surface Pro 11 sends it.
-bix() { # $1 = file, $2 = cycle count
-  python - "$1" "$2" <<'EOF'
-import struct, sys
-body = struct.pack("<15I", 0, 51480, 47370, 1, 7580, 0, 0, int(sys.argv[2], 0), 1000,
-                   0xFFFFFFFF, 0xFFFFFFFF, 1000, 1000, 10, 10)
-data = b"\0" + body + b"\0" * 58
-assert len(data) == 119
-open(sys.argv[1], "wb").write(data)
-EOF
-}
-battery_info() { python "$package_dir/surface-pro-11-battery-info" --out "$scratch/battery" --bix "$@"; }
-bix "$scratch/bix-148" 148
-battery_info "$scratch/bix-148"
-[[ $(<"$scratch/battery/cycle-count") == 148 ]] ||
-  fail "the EC's cycle count is written for the battery card"
-[[ $(python -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["cycle_count"], d["design_capacity_mwh"], d["last_full_capacity_mwh"])' \
-  "$scratch/battery/battery.json") == "148 51480 47370" ]] ||
-  fail "battery.json carries the count and both capacities"
-[[ $(stat -c %a "$scratch/battery/cycle-count") == 644 ]] ||
-  fail "the cycle count is readable by the desktop user"
-bix "$scratch/bix-unknown" 0xFFFFFFFF
-battery_info "$scratch/bix-unknown"
-[[ ! -e $scratch/battery/cycle-count ]] ||
-  fail "an unknown cycle count leaves no number behind"
-head -c 20 "$scratch/bix-148" >"$scratch/bix-short"
-battery_info "$scratch/bix-short" 2>/dev/null && fail "a short EC reply is an error"
+# Exercise the real request and cache logic with a simulated Surface EC.
+python - "$package_dir/surface-pro-11-battery-info" "$scratch/cycle-count" <<'PY'
+import ctypes
+from pathlib import Path
+import runpy
+import struct
+import sys
+from unittest.mock import patch
+
+refresh = runpy.run_path(sys.argv[1])["refresh"]
+output = Path(sys.argv[2])
+
+def update(cycles, *, status=0, length=119, revision=0):
+    def ioctl(fd, command, request):
+        assert command == 0xC028A501
+        assert len(request) == 40
+        assert request[:24] == bytes([2, 1, 2, 1, 1]) + bytes(19)
+        address, capacity = struct.unpack_from("<QH", request, 24)
+        assert capacity == 119
+        reply = struct.pack("<B15I", revision, 0, 51480, 47370, 1, 7580, 0, 0,
+                            cycles, 1000, 0, 0, 1000, 1000, 10, 10) + bytes(58)
+        ctypes.memmove(address, reply, min(length, capacity))
+        struct.pack_into("<h", request, 6, status)
+        struct.pack_into("<H", request, 32, length)
+
+    with patch("fcntl.ioctl", ioctl):
+        refresh("/dev/null", output)
+
+update(0)
+assert output.read_bytes() == b"0\n"
+update(0x10203)
+assert output.read_bytes() == b"66051\n"
+assert output.stat().st_mode & 0o777 == 0o644
+for invalid in ({"length": 32}, {"length": 118}, {"length": 120}, {"revision": 1}, {"status": -5}):
+    try:
+        update(148, **invalid)
+    except (ValueError, OSError):
+        pass
+    else:
+        raise AssertionError(f"accepted invalid EC reply {invalid}")
+    assert output.read_bytes() == b"66051\n"
+update(0xFFFFFFFF)
+assert not output.exists()
+update(0xFFFFFFFF)
+assert not output.exists()
+PY
+
 grep -q 'timers.target.wants/surface-pro-11-battery-info.timer' "$package_dir/PKGBUILD" ||
   fail "the cycle count timer is enabled by the package"
+for unit in service timer; do
+  grep -Fxq 'ConditionFirmware=device-tree-compatible(microsoft,denali)' \
+    "$package_dir/surface-pro-11-battery-info.$unit" ||
+    fail "the battery $unit runs only on the Surface Pro 11"
+done
 
 # The EC's own charge hold (Windows' Smart Charging), against a fake EC.
 charge_hold() { SURFACE_PRO_11_EC_FAKE="$scratch/ec.json" python "$package_dir/surface-pro-11-charge-hold" "$@"; }
