@@ -1,0 +1,36 @@
+Subject: [PATCH] ASoC: qcom: x1e80100: retain the Surface Pro 11 PA cap
+
+Rebase the Denali cap on Omarchy 3068. Keep the Surface Pro 12th
+Edition in the digital-only group and retain the SP11 PA setting
+paired with the distribution's speaker profile.
+
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -47,12 +47,11 @@
+ 		 * to reduce the risk of speaker damage until we have active
+ 		 * speaker protection in place.
+ 		 *
+-		 * The Surface Pro 11 is raised to 0 dB (84) digital and +9 dB
+-		 * (12) PA, the values the upstream UCM sequences for the WSA
+-		 * macro and the wsa884x two-speaker profile request. Upstream's
+-		 * cap left its speakers at roughly half the Windows loudness;
+-		 * its amplifiers' OCP, PBR and thermal protection (the wsa884x
+-		 * 2S/4 ohm profile) are relied on instead.
++		 * The Surface Pro 11 is raised to 0 dB (84) digital and +15 dB
++		 * (27) PA — 3 dB below Windows' +18 dB (half the peak power) —
++		 * paired with the PipeWire Dolby excursion/thermal limiter chain
++		 * and the wsa884x 2S/4 ohm OCP/PBR profile until ADSP SPv5
++		 * VI-sense speaker protection is enabled.
+ 		 *
+ 		 * The ASUS Zenbook A16, Zenbook 14 (UX3480QA), and Microsoft
+ 		 * Surface Pro 12th Edition get the 0 dB digital ceiling only.
+@@ -68,7 +67,7 @@
+ 		 */
+ 		if (of_machine_is_compatible("microsoft,denali")) {
+ 			digital_max = 84;
+-			pa_max = 12;
++			pa_max = 27;
+ 		} else if (of_machine_is_compatible("asus,zenbook-a16-ux3607oa") ||
+ 			   of_machine_is_compatible("asus,zenbook-14-ux3480qa") ||
+ 			   of_machine_is_compatible("microsoft,surface-pro-12th-edition")) {

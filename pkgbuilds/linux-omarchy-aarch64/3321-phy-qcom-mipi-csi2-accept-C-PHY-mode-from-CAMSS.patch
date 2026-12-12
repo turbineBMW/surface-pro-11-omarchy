@@ -1,0 +1,46 @@
+Subject: [PATCH] phy: qcom-mipi-csi2: accept C-PHY mode from CAMSS
+
+Omarchy 3007 supplies the C-PHY endpoint parser, lane programming and
+shutdown sequence. Keep the explicit PHY mode support needed by 3322.
+Reject a mismatch between the mode and endpoint, and validate D-PHY
+timings only on D-PHY links.
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
+@@ -104,9 +104,23 @@
+ 	struct mipi_csi2phy_stream_cfg *stream_cfg = &csi2phy->stream_cfg;
+ 	int ret;
+ 
+-	ret = phy_mipi_dphy_config_validate(dphy_cfg);
+-	if (ret)
+-		return ret;
++	/*
++	 * C-PHY reuses the D-PHY option block: @lanes counts trios and
++	 * @hs_clk_rate carries the link frequency the consumer derived from
++	 * the sensor, which is what the PHY clock rates are scaled from.
++	 * The D-PHY timing fields do not apply and are not validated.
++	 */
++	if (csi2phy->phy_mode == PHY_MODE_MIPI_CPHY) {
++		if (!stream_cfg->is_cphy)
++			return -EINVAL;
++	} else {
++		if (stream_cfg->is_cphy)
++			return -EINVAL;
++
++		ret = phy_mipi_dphy_config_validate(dphy_cfg);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (dphy_cfg->lanes < 1 ||
+ 	    dphy_cfg->lanes > (stream_cfg->is_cphy ? CSI2_MAX_CPHY_LANES : CSI2_MAX_DATA_LANES))
+@@ -125,7 +139,7 @@
+ {
+ 	struct mipi_csi2phy_device *csi2phy = phy_get_drvdata(phy);
+ 
+-	if (mode != PHY_MODE_MIPI_DPHY)
++	if (mode != PHY_MODE_MIPI_DPHY && mode != PHY_MODE_MIPI_CPHY)
+ 		return -EOPNOTSUPP;
+ 
+ 	csi2phy->phy_mode = mode;
