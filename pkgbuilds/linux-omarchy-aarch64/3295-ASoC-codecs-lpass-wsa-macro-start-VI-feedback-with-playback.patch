@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Tue, 22 Dec 2026 15:00:00 -0500
+Subject: [PATCH] ASoC: codecs: lpass-wsa-macro: start V/I feedback with playback on the SP11
+
+Speaker protection needs the amplifiers' voltage and current feedback for as
+long as something plays. The macro only sends it to a capture stream, which
+the playback graph doesn't have.
+
+On the Surface Pro 11's speaker macro, start the feedback when playback
+starts and stop it when the playback path powers down. Enable the first
+amplifier's pair before the second's, so that the DSP gets V1, I1, V2, I2.
+Hold playback muted until the feedback runs, then unmute both channels
+together.
+
+Refuse to play with -ENOLINK while a WSA_SPKR_VI switch is off, since the
+speakers would run unprotected. Refuse to change those switches with -EBUSY
+while the feedback runs. The tablet's second WSA macro drives no speakers and
+is left alone, as are other machines.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ sound/soc/codecs/lpass-wsa-macro.c | 119 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 118 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/codecs/lpass-wsa-macro.c b/sound/soc/codecs/lpass-wsa-macro.c
+index 5de5464..e6d0ddd 100644
+--- a/sound/soc/codecs/lpass-wsa-macro.c
++++ b/sound/soc/codecs/lpass-wsa-macro.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ 
+ #include <linux/cleanup.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+@@ -412,6 +413,9 @@ struct wsa_macro {
+ 	int spkr_gain_offset;
+ 	int spkr_mode;
+ 	u32 pcm_rate_vi;
++	/* Start the V/I feedback with playback, for speaker protection */
++	bool auto_vi;
++	bool vi_running;
+ 	int is_softclip_on[WSA_MACRO_SOFTCLIP_MAX];
+ 	int softclip_clk_users[WSA_MACRO_SOFTCLIP_MAX];
+ 	struct regmap *regmap;
+@@ -1354,7 +1358,93 @@ static int wsa_macro_get_channel_map(const struct snd_soc_dai *dai,
+ 	return 0;
+ }
+ 
++static void wsa_macro_enable_disable_vi_sense(struct snd_soc_component *component, bool enable,
++						u32 tx_reg0, u32 tx_reg1, u32 val);
++static void wsa_macro_enable_disable_vi_feedback(struct snd_soc_component *component,
++						 bool enable, u32 rate);
++
++static void wsa_macro_mute_rx(struct wsa_macro *wsa, bool mute)
++{
++	unsigned int val = mute ? CDC_WSA_RX_PATH_PGA_MUTE_ENABLE : 0;
++
++	regmap_update_bits(wsa->regmap, CDC_WSA_RX0_RX_PATH_CTL,
++			   CDC_WSA_RX_PATH_PGA_MUTE_EN_MASK, val);
++	regmap_update_bits(wsa->regmap, CDC_WSA_RX1_RX_PATH_CTL,
++			   CDC_WSA_RX_PATH_PGA_MUTE_EN_MASK, val);
++}
++
++/*
++ * Start the V/I feedback of both amplifiers. The speaker protection expects
++ * V1, I1, V2, I2, an order that the macro latches after each pair is enabled.
++ */
++static int wsa_macro_start_vi(struct snd_soc_component *component, struct wsa_macro *wsa)
++{
++	if (!test_bit(WSA_MACRO_TX0, &wsa->active_ch_mask[WSA_MACRO_AIF_VI]) ||
++	    !test_bit(WSA_MACRO_TX1, &wsa->active_ch_mask[WSA_MACRO_AIF_VI])) {
++		dev_err(wsa->dev, "speaker protection needs both WSA_SPKR_VI switches on\n");
++		return -ENOLINK;
++	}
++
++	if (READ_ONCE(wsa->vi_running))
++		return 0;
++
++	/* Let the amplifiers' sense paths settle first. */
++	usleep_range(10000, 10500);
++
++	WRITE_ONCE(wsa->vi_running, true);
++	wsa_macro_enable_disable_vi_sense(component, true,
++					  CDC_WSA_TX0_SPKR_PROT_PATH_CTL,
++					  CDC_WSA_TX1_SPKR_PROT_PATH_CTL,
++					  CDC_WSA_TX_SPKR_PROT_PCM_RATE_8K);
++	snd_soc_component_write(component, CDC_WSA_TOP_TOP_CFG1, 0x03);
++	wsa_macro_enable_disable_vi_sense(component, true,
++					  CDC_WSA_TX2_SPKR_PROT_PATH_CTL,
++					  CDC_WSA_TX3_SPKR_PROT_PATH_CTL,
++					  CDC_WSA_TX_SPKR_PROT_PCM_RATE_8K);
++	snd_soc_component_write(component, CDC_WSA_TOP_TOP_CFG1, 0x03);
++
++	return 0;
++}
++
++/*
++ * The macro is the last codec DAI on the link, so both amplifiers are on by
++ * now. Playback has been held muted since power up. Start the feedback, then
++ * release both channels together.
++ */
++static int wsa_macro_trigger(struct snd_pcm_substream *substream, int cmd,
++			     struct snd_soc_dai *dai)
++{
++	struct snd_soc_component *component = dai->component;
++	struct wsa_macro *wsa = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	if (!wsa->auto_vi || dai->id != WSA_MACRO_AIF1_PB)
++		return 0;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (WARN_ON_ONCE(!substream->pcm->nonatomic))
++			return -EINVAL;
++		ret = wsa_macro_start_vi(component, wsa);
++		if (ret)
++			return ret;
++		usleep_range(6000, 6500);
++		wsa_macro_mute_rx(wsa, false);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		wsa_macro_mute_rx(wsa, true);
++		break;
++	}
++
++	return 0;
++}
++
+ static const struct snd_soc_dai_ops wsa_macro_dai_ops = {
++	.trigger = wsa_macro_trigger,
+ 	.hw_params = wsa_macro_hw_params,
+ 	.get_channel_map = wsa_macro_get_channel_map,
+ };
+@@ -1898,6 +1988,11 @@ static int wsa_macro_enable_interpolator(struct snd_soc_dapm_widget *w,
+ 						event, gain_reg);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		if (READ_ONCE(wsa->vi_running)) {
++			wsa_macro_enable_disable_vi_feedback(component, false,
++							     CDC_WSA_TX_SPKR_PROT_PCM_RATE_8K);
++			WRITE_ONCE(wsa->vi_running, false);
++		}
+ 		wsa_macro_config_compander(component, w->shift, event);
+ 		wsa_macro_config_softclip(component, w->shift, event);
+ 		wsa_macro_enable_prim_interpolator(component, reg, event);
+@@ -1934,6 +2029,7 @@ static int wsa_macro_spk_boost_event(struct snd_soc_dapm_widget *w,
+ 				     int event)
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct wsa_macro *wsa = snd_soc_component_get_drvdata(component);
+ 	u16 boost_path_ctl, boost_path_cfg1;
+ 	u16 reg, reg_mix;
+ 
+@@ -1965,7 +2061,9 @@ static int wsa_macro_spk_boost_event(struct snd_soc_dapm_widget *w,
+ 						0x10, 0x00);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMU:
+-		snd_soc_component_update_bits(component, reg, 0x10, 0x00);
++		/* With the feedback, the stream start unmutes. */
++		snd_soc_component_update_bits(component, reg, CDC_WSA_RX_PATH_PGA_MUTE_EN_MASK,
++					      wsa->auto_vi ? CDC_WSA_RX_PATH_PGA_MUTE_ENABLE : 0);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		snd_soc_component_update_bits(component, boost_path_ctl,
+@@ -2269,6 +2367,11 @@ static int wsa_macro_vi_feed_mixer_put(struct snd_kcontrol *kcontrol,
+ 	u32 spk_tx_id = mixer->shift;
+ 	u32 dai_id = widget->shift;
+ 
++	/* The feedback in use must be stopped with the routes it started with. */
++	if (READ_ONCE(wsa->vi_running) &&
++	    !!enable != test_bit(spk_tx_id, &wsa->active_ch_mask[dai_id]))
++		return -EBUSY;
++
+ 	if (enable) {
+ 		if (spk_tx_id == WSA_MACRO_TX0 &&
+ 			!test_bit(WSA_MACRO_TX0,
+@@ -2688,6 +2791,18 @@ static const struct snd_soc_component_driver wsa_macro_component_drv = {
+ 	.num_dapm_routes = ARRAY_SIZE(wsa_audio_map),
+ };
+ 
++/*
++ * The Surface Pro 11 has two WSA macros with the same compatible. Only this
++ * one drives speakers.
++ */
++static bool wsa_macro_has_sp11_speakers(struct platform_device *pdev)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++	return of_machine_is_compatible("microsoft,denali") &&
++	       res && res->start == 0x06b00000;
++}
++
+ static int wsa_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2702,6 +2817,8 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 	if (!wsa)
+ 		return -ENOMEM;
+ 
++	wsa->auto_vi = wsa_macro_has_sp11_speakers(pdev);
++
+ 	wsa->macro = devm_clk_get_optional(dev, "macro");
+ 	if (IS_ERR(wsa->macro))
+ 		return dev_err_probe(dev, PTR_ERR(wsa->macro), "unable to get macro clock\n");
+-- 
+2.56.0

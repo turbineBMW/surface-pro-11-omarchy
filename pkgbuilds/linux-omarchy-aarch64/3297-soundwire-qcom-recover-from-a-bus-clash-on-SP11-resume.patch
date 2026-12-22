@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Tue, 22 Dec 2026 15:00:00 -0500
+Subject: [PATCH] soundwire: qcom: recover from a bus clash on the SP11's resume
+
+The Surface Pro 11's speaker bus is reset and enumerated again on every
+runtime resume. Now and then this ends in a bus clash in the first frames,
+which can leave an amplifier missing or with wrong register values.
+
+Start the frames with enumeration held, and look for a clash before any
+device has an address. If there is one, stop the frames, cycle the interface
+clock and start once more. Then let the devices enumerate and wait for both
+amplifiers, so that the bus never sees one of them missing. On suspend, stop
+the frames before their clock is gated.
+
+Other machines and other controllers keep the current sequence.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ drivers/soundwire/qcom.c | 153 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 139 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 3f0c197..cd7a54e 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -5,6 +5,7 @@
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/debugfs.h>
+@@ -635,12 +636,10 @@ static int qcom_swrm_get_alert_slave_dev_num(struct qcom_swrm_ctrl *ctrl)
+ 	return -EINVAL;
+ }
+ 
+-static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
++static void swrm_decode_device_status(struct qcom_swrm_ctrl *ctrl, u32 val)
+ {
+-	u32 val;
+ 	int i;
+ 
+-	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
+ 	ctrl->slave_status = val;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+@@ -652,6 +651,14 @@ static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
+ 	}
+ }
+ 
++static void qcom_swrm_get_device_status(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 val;
++
++	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &val);
++	swrm_decode_device_status(ctrl, val);
++}
++
+ static void qcom_swrm_set_slave_dev_num(struct sdw_bus *bus,
+ 					struct sdw_slave *slave, int devnum)
+ {
+@@ -989,7 +996,7 @@ static void qcom_swrm_program_mm_sync(struct qcom_swrm_ctrl *ctrl)
+ 			SWRM_V3_COMP_FEATURE_CFG_CLK_STOP_EXEC_ON_CMD_IGNORE);
+ }
+ 
+-static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
++static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl, bool hold_enumeration)
+ {
+ 	u32 val;
+ 
+@@ -1007,8 +1014,8 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ 	if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY)
+ 		ctrl->reg_write(ctrl, SWRM_MCP_FRAME_CTRL_BANK_ADDR(1), val);
+ 
+-	/* Enable Auto enumeration */
+-	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
++	/* Enable Auto enumeration, unless the caller does it once the link runs */
++	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, hold_enumeration ? 0 : 1);
+ 
+ 	/* dependent has no sdw_bus; keep IRQ dispatch masked */
+ 	if (ctrl->mm_role != QCOM_SWRM_MM_DEPENDENT)
+@@ -1047,12 +1054,15 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ 				SWRM_RD_WR_CMD_RETRIES);
+ 	}
+ 
+-	/* COMP Enable */
+-	ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_ENABLE_MSK);
++	/* The write further down enables a held link, once and in pulse mode. */
++	if (!hold_enumeration) {
++		/* COMP Enable */
++		ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_ENABLE_MSK);
+ 
+-	/* Set IRQ to PULSE */
+-	ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR,
+-			SWRM_COMP_CFG_IRQ_LEVEL_OR_PULSE_MSK);
++		/* Set IRQ to PULSE */
++		ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR,
++				SWRM_COMP_CFG_IRQ_LEVEL_OR_PULSE_MSK);
++	}
+ 
+ 	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+ 			0xFFFFFFFF);
+@@ -2074,10 +2084,10 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		goto err_clk;
+ 	}
+ 
+-	qcom_swrm_init(ctrl);
++	qcom_swrm_init(ctrl, false);
+ 
+ 	if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && ctrl->peer_ctrl) {
+-		ret = qcom_swrm_init(ctrl->peer_ctrl);
++		ret = qcom_swrm_init(ctrl->peer_ctrl, false);
+ 		if (ret) {
+ 			dev_err(dev, "peer init failed: %d\n", ret);
+ 			goto err_master_add;
+@@ -2178,6 +2188,104 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ 	pm_runtime_set_suspended(dev);
+ }
+ 
++/*
++ * On the Surface Pro 11, resetting the link for a resume sometimes ends in a
++ * bus clash in the first frames.
++ */
++static bool swrm_resume_can_clash(struct qcom_swrm_ctrl *ctrl)
++{
++	return ctrl->clock_stop_not_supported && ctrl->mmio &&
++	       ctrl->mm_role != QCOM_SWRM_MM_PRIMARY &&
++	       of_machine_is_compatible("microsoft,denali");
++}
++
++static bool swrm_link_clashed(struct qcom_swrm_ctrl *ctrl)
++{
++	return readl(ctrl->mmio + ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS]) &
++	       SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
++}
++
++static void swrm_stop_frames(struct qcom_swrm_ctrl *ctrl)
++{
++	ctrl->reg_write(ctrl, SWRM_COMP_CFG_ADDR,
++			SWRM_COMP_CFG_IRQ_LEVEL_OR_PULSE_MSK);
++	swrm_wait_for_frame_gen_disabled(ctrl);
++}
++
++/* The two amplifiers are always devices 1 and 2. */
++static bool swrm_sp11_amps_present(u32 status)
++{
++	unsigned int i, state;
++
++	for (i = 1; i <= 2; i++) {
++		state = (status >> (i * SWRM_MCP_SLV_STATUS_SZ)) & SWRM_MCP_SLV_STATUS_MASK;
++		if (state != SDW_SLAVE_ATTACHED && state != SDW_SLAVE_ALERT)
++			return false;
++	}
++
++	return true;
++}
++
++/*
++ * Start the frames with enumeration held, and look for a clash before any
++ * device has an address. Cycling the interface clock clears it. Called with
++ * the interrupt disabled and hclk on. On success hclk is still on.
++ */
++static int swrm_resume_checked(struct qcom_swrm_ctrl *ctrl)
++{
++	bool retried = false;
++	bool clashed;
++	u32 status;
++	int ret;
++
++restart:
++	usleep_range(300, 350);
++	reinit_completion(&ctrl->enumeration);
++	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
++	usleep_range(100, 105);
++
++	qcom_swrm_init(ctrl, true);
++
++	clashed = swrm_link_clashed(ctrl);
++	if (!clashed) {
++		usleep_range(2000, 2100);
++		clashed = swrm_link_clashed(ctrl);
++	}
++
++	/* Only device 0 may be there: an address would be lost in a restart. */
++	if (clashed && !retried && readl(ctrl->mmio + SWRM_MCP_SLV_STATUS) <= 1) {
++		retried = true;
++		dev_info(ctrl->dev, "bus clash on resume, restarting the link\n");
++		swrm_stop_frames(ctrl);
++		clk_disable_unprepare(ctrl->hclk);
++		usleep_range(5000, 5500);
++		ret = clk_prepare_enable(ctrl->hclk);
++		if (ret)
++			return ret;
++		goto restart;
++	}
++
++	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
++
++	/* Wait for both, so that the bus never sees one of them missing. */
++	if (readl_poll_timeout(ctrl->mmio + SWRM_MCP_SLV_STATUS, status,
++			       swrm_sp11_amps_present(status), 100, TIMEOUT_MS * 1000))
++		dev_err(ctrl->dev, "amplifiers missing on resume, status %#x\n", status);
++
++	/*
++	 * An alert is for the interrupt thread, as its handler takes a runtime
++	 * PM reference on the device, which this resume would wait for.
++	 */
++	if (status & (SDW_SLAVE_ALERT << 2 | SDW_SLAVE_ALERT << 4))
++		return 0;
++
++	swrm_decode_device_status(ctrl, status);
++	qcom_swrm_enumerate(&ctrl->bus);
++	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++
++	return 0;
++}
++
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+@@ -2192,6 +2300,20 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 			disable_irq_nosync(ctrl->wake_irq);
+ 	}
+ 
++	if (swrm_resume_can_clash(ctrl)) {
++		ret = clk_prepare_enable(ctrl->hclk);
++		if (!ret)
++			ret = swrm_resume_checked(ctrl);
++		if (ret) {
++			if (ctrl->wake_irq > 0 &&
++			    irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
++				enable_irq(ctrl->wake_irq);
++			return ret;
++		}
++		enable_irq(ctrl->irq);
++		return 0;
++	}
++
+ 	clk_prepare_enable(ctrl->hclk);
+ 	enable_irq(ctrl->irq);
+ 
+@@ -2200,7 +2322,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+ 		usleep_range(100, 105);
+ 
+-		qcom_swrm_init(ctrl);
++		qcom_swrm_init(ctrl, false);
+ 
+ 		usleep_range(100, 105);
+ 		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+@@ -2293,6 +2415,9 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	}
+ 
+ 	disable_irq(ctrl->irq);
++	/* Stop the frames before their clock is gated. */
++	if (swrm_resume_can_clash(ctrl))
++		swrm_stop_frames(ctrl);
+ 	clk_disable_unprepare(ctrl->hclk);
+ 
+ 	usleep_range(300, 305);
+-- 
+2.56.0
