@@ -15,7 +15,7 @@ default "music" profile, what makes Windows loud and keeps the speakers safe:
   held well below full scale, the rest may reach 0 dBFS.
 
 This script rebuilds that as: param_eq per channel -> linear gain ->
-LSP crossover -> one LSP limiter per band at the regulator's ceiling ->
+LSP crossover -> one LSP limiter per band at or below the regulator's ceiling ->
 mixer -> slow RMS thermal compressor -> output limiter -> speakers
 (lsp-plugins-lv2). All Dolby values are in 1/16 dB.
 """
@@ -153,6 +153,16 @@ def eq_filters(centers, gains_db):
     return [(t, f, round(gi, 2), q) for (t, f, q), gi in zip(shape, g)]
 
 
+# Taken off the Windows ceilings, in dB: one value per bass band, then the
+# output limiter. Windows also runs the ADSP's SPv5 behind its regulator, which
+# holds the cones to 0.75 mm of travel. Without it the Windows ceilings let bass
+# and low mids add up to about 1.1 mm (from the driver model in the Windows
+# calibration data) and the cones audibly crackle at full volume. These cuts keep
+# the worst case below 0.5 mm. Most of the first band is too low to be heard.
+CEILING_CUTS_DB = (20.0, 6.0, 12.0, 7.0, 3.0)
+OUTPUT_CUT_DB = 2.0
+
+
 def limiter_bands(t, ceiling_db, merge_db):
     """Collapse the 20 Dolby bands onto a few limiter bands: the isolated
     (bass) Dolby bands, with neighbours whose ceilings lie within merge_db
@@ -185,6 +195,10 @@ def render(t, args):
     ceiling_db = t["peak_level_db"] - args.margin
     gain_db = t["volmax_db"] + t["system_gain_db"] + t["postgain_db"] - args.gain_trim
     splits, bands = limiter_bands(t, ceiling_db, args.merge_db)
+    if len(bands) != len(CEILING_CUTS_DB) + 1:
+        sys.exit(f"{len(bands) - 1} bass bands, but CEILING_CUTS_DB has {len(CEILING_CUTS_DB)}: "
+                 "the cuts were measured for the Surface Pro 11's tuning with the default --merge-db")
+    out_db = ceiling_db - OUTPUT_CUT_DB
     L = []
     w = L.append
     w("# Surface Pro 11 speakers: the Windows speaker tuning as a PipeWire filter chain.")
@@ -193,9 +207,10 @@ def render(t, args):
     w(f"# (tuning version {t['tuning_version']}, profile \"{t['profile']}\").")
     w("# Chain: speaker EQ -> gain -> crossover -> a limiter per band -> mix -> thermal -> output limiter.")
     w("#")
-    w("# The multiband limiter provides excursion protection (bass ceilings from")
-    w("# the Windows Dolby regulator; everything above may reach")
-    w(f"# {ceiling_db:+.1f} dBFS). The slow RMS compressor (\"thermal\") caps sustained high-RMS")
+    w("# The multiband limiter provides excursion protection: the bass ceilings are")
+    w("# the Windows Dolby regulator's, lowered so the bands together keep the cones")
+    w("# within the travel limit in Windows' calibration data. The sum may reach")
+    w(f"# {out_db:+.1f} dBFS. The slow RMS compressor (\"thermal\") caps sustained high-RMS")
     w("# load while leaving transients and speech untouched, standing in for ADSP")
     w(f"# SPv5 thermal protection. The gain in front ({gain_db:+.1f} dB) is the Windows volume")
     w("# maximizer. Lowering the gain is always safe; raising a ceiling is not.")
@@ -242,15 +257,17 @@ def render(t, args):
     w("            }")
     w("          }")
     # One brickwall limiter per band. Same lookahead everywhere so the bands
-    # stay time-aligned; a longer release below 300 Hz so the gain does not
-    # pump within a bass cycle.
+    # stay time-aligned. The bass bands attack and release over 20 ms, the
+    # limiter's maximum: faster ones follow each bass cycle and distort it
+    # (13% THD at 100 Hz full scale with 5 ms, 0.7% with 20 ms).
     for i, (hi, lo, centers) in enumerate(bands):
         what = (" and ".join(f"{c} Hz" for c in centers) + " bands") if centers else "everything above"
-        rt = 20.0 if (centers and centers[0] < 300) else 5.0
-        w(f"          # Band {i+1}, {what}: ceiling {hi:+.1f} dB (Windows softens from {lo:+.1f} dB).")
+        cut = CEILING_CUTS_DB[i] if centers else 0.0
+        tm = 20.0 if centers else 5.0
+        w(f"          # Band {i+1}, {what}: ceiling {hi - cut:+.1f} dB (Windows {hi:+.1f} dB, softening from {lo:+.1f} dB).")
         w(f"          {{ type = lv2  name = lim{i+1}  plugin = \"{LSP_LIMITER}\"")
         w(f"            control = {{ enabled = 1  ovs = 0  boost = 0  alr = 0  knee = 1.0"
-          f"  th = {lin(hi):.4f}  lk = 10.0  at = 5.0  rt = {rt} }} }}")
+          f"  th = {lin(hi - cut):.4f}  lk = 20.0  at = {tm}  rt = {tm} }} }}")
     for name in ["mix_l", "mix_r"]:
         gains = "  ".join(f'"Gain {i+1}" = 1.0' for i in range(len(bands)))
         w(f"          {{ type = builtin  name = {name}  label = mixer  control = {{ {gains} }} }}")
@@ -261,10 +278,10 @@ def render(t, args):
     w(f"            control = {{ enabled = 1  cm = 0  scm = 1  scs = 5  sct = 0  scr = 250.0"
       f"  al = {lin(-9.0):.4f}  at = 800.0  rt = 2000.0  cr = 6.0  kn = {lin(-3.0):.4f}"
       f"  mk = 1.0  cdr = 0.0  cwt = 1.0  cdw = 100.0 }} }}")
-    w(f"          # Output limiter at {ceiling_db:+.1f} dBFS for the summed bands.")
+    w(f"          # Output limiter at {out_db:+.1f} dBFS for the summed bands.")
     w(f"          {{ type = lv2  name = limout  plugin = \"{LSP_LIMITER}\"")
     w(f"            control = {{ enabled = 1  ovs = 0  boost = 0  alr = 0  knee = 1.0"
-      f"  th = {lin(ceiling_db):.4f}  lk = 5.0  at = 5.0  rt = 5.0 }} }}")
+      f"  th = {lin(out_db):.4f}  lk = 5.0  at = 5.0  rt = 5.0 }} }}")
     w("        ]")
     w("        links = [")
     w('          { output = "eq:Out 1" input = "gain_l:In" }')

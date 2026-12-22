@@ -458,6 +458,18 @@ grep -q 'name = thermal  plugin = "http://lsp-plug.in/plugins/lv2/compressor_ste
   grep -q 'output = "mix_l:Out" input = "thermal:in_l"' "$package_dir/50-surface-pro-11-speakers.conf" &&
   grep -q 'output = "thermal:out_l" input = "limout:in_l"' "$package_dir/50-surface-pro-11-speakers.conf" ||
   fail "the speaker filter chain includes the slow RMS thermal governor before limout"
+python - "$package_dir/50-surface-pro-11-speakers.conf" <<'CHECK' || fail "the speaker limiters stay at or below the ceilings that keep cone travel and coil heat in limits"
+import re, sys
+conf = open(sys.argv[1]).read()
+lim = {n: {k: float(v) for k, v in re.findall(r'(\w+) = ([\d.]+)', c)}
+       for n, c in re.findall(r'name = (lim\w+)  plugin.*?control = \{(.*?)\}', conf, re.S)}
+top = dict(lim1=0.0588, lim2=0.2240, lim3=0.0632, lim4=0.0807, lim5=0.2289, lim6=0.9442, limout=0.7500)
+al = re.search(r'name = thermal .*? al = ([\d.]+)', conf, re.S)
+ok = lim.keys() == top.keys() and all(lim[n]["th"] <= t and lim[n]["enabled"] == 1 and lim[n]["boost"] == 0 for n, t in top.items())
+ok = ok and len({lim[f"lim{i}"]["lk"] for i in range(1, 7)}) == 1  # the bands stay time-aligned
+ok = ok and all(lim[f"lim{i}"][k] == 20 for i in range(1, 6) for k in ("at", "rt"))
+sys.exit(0 if ok and al and float(al.group(1)) <= 0.3549 else 1)
+CHECK
 for unit in surface-pro-11-flex-autopair surface-pro-11-flex-reconnect; do
   grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' "$package_dir/$unit.service" ||
     fail "$unit runs only on the Surface Pro 11"
