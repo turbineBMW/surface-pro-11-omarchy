@@ -5,7 +5,7 @@
 
 pkgname=microsoft-surface-pro-11-support
 pkgver=1
-pkgrel=10.3
+pkgrel=10.4
 pkgdesc="Hardware support for the Microsoft Surface Pro 11 (Snapdragon X Elite and X Plus) not yet carried upstream"
 arch=('aarch64')
 # Qualcomm-only: the pacman platform guard keeps it off other hardware.
@@ -17,7 +17,7 @@ license=('MIT' 'BSD-3-Clause' 'LicenseRef-QualcommAtheros-ath10k')
 depends=('alsa-ucm-conf' 'bluez' 'bluez-utils' 'ddcutil' 'linux-firmware-qcom>=20261019-1.1' 'lsp-plugins-lv2'
          'pipewire' 'python' 'microsoft-surface-snapdragon-addresses' 'wireplumber')
 optdepends=('iptsd: pen and touch, restarted across suspend by this package')
-makedepends=('alsa-ucm-conf' 'linux-firmware-atheros' 'python' 'zstd')
+makedepends=('alsa-ucm-conf' 'alsa-utils' 'linux-firmware-atheros' 'python' 'zstd')
 # Renamed from surface-pro-11-support: provides and replaces it, so installed machines move to
 # this name on the next update.
 provides=('surface-pro-11-support')
@@ -31,6 +31,7 @@ _libdir=/usr/lib/surface-pro-11-support
 source=(
   'MICROSOFT-Surface-Pro-11.conf'
   'Surface11-HiFi.conf'
+  'X1E80100-Microsoft-Surface-Pro-11-spv5.conf'
   'extract-ath12k-board.py'
   '50-surface-pro-11-cameras.conf'
   '50-surface-pro-11-speakers.conf'
@@ -65,7 +66,8 @@ source=(
   'LICENSE'
 )
 sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
-            '99bfcb7bee4dae493ce60541f001c6dcd1d23e7d8641b3d3756813509c53d24d'
+            '576da18cdaa5dee4537d70a68ffb014f3ae3976515cfecdff32fd5d67b2b4577'
+            'f84ea633fdb513b7c590a7d7383f061ddc7965afc063b0f4fefd7c60e524cbba'
             'feb8880bdca4c3061093d2b8aa2464efad9f2ff9a03cdb09a799da620a0791b4'
             'd2d12a13625950787a05d45674dca3f7f4e7bff7c01d0d3848486f70eb189767'
             '004b25daa5822ac0811d75bcc9ee8dfd91b607e0dcef9d6d453266cabaf3fea3'
@@ -96,7 +98,7 @@ sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
             '755d6e4e6106247a4883252dabd5afa72ed3f871a5b45d31b0e9a83b4fa6e60b'
             '16117bf87eff67463962e1de50799e1dd05baa8b39746cf1b93f2f445bb7c84f'
             'eb703cfc8e06210e1340c3272c0da6a0426f525fa0f49935b69b8b9e1546e7f4'
-            'c4c8b44d731b139f8ed573aaafa32d2cd0b56b5e95a8353512230e072e44ccb3'
+            '9a65add9f007d689bd96a0f08103f9b3a6c924437677135c7d34850978556e19'
             'f74f925ccd6fc2f4b9bdf7682f6927a64809c8668e8232997c541cc6f992787b')
 
 # The Surface reports generic WCN7850 identifiers (subsystem 17cb:1107,
@@ -106,8 +108,18 @@ sha256sums=('3823fdb49f0ed5e97e6faa23b53fda90f8135e7a4e66c3864dc973d036c42b78'
 _board_record='bus=pci,vendor=17cb,device=1107,subsystem-vendor=17cb,subsystem-device=3378,qmi-chip-id=2,qmi-board-id=255'
 _board_bytes=88872
 _board_sha256=0ef5f6f3cb124f33c6de52371819ccd7c13763ceb86d476a178fd56e4cdc26a3
+# Deliberate tripwire: the speaker protection topology must stay byte-identical
+# to the one validated on the device. A change in alsatplg's output fails the
+# build here and needs a fresh check on hardware before this value moves.
+_topology=X1E80100-Microsoft-Surface-Pro-11-spv5
+_topology_sha256=bf89b100e25335c64a0e616a565d80f4d7b899c65b0eaa7b555923eb1cf462e6
 
 build() {
+  # alsatplg warns about DAPM routes to the DAIs' own widgets, which only the
+  # kernel creates.
+  alsatplg -c "$_topology.conf" -o "$_topology-tplg.bin"
+  echo "$_topology_sha256  $_topology-tplg.bin" | sha256sum -c
+
   local container=/usr/lib/firmware/ath12k/WCN7850/hw2.0/board-2.bin
   if [[ ! -f $container && -f $container.zst ]]; then
     zstd -dq "$container.zst" -o board-2.bin
@@ -120,6 +132,8 @@ build() {
 
 package() {
   install -Dm644 board.bin "$pkgdir/usr/lib/firmware/ath12k/WCN7850/hw2.0/board.bin"
+  install -Dm644 "$_topology-tplg.bin" \
+    "$pkgdir/usr/lib/firmware/qcom/x1e80100/$_topology-tplg.bin"
   # Compressed, so linux-firmware's copy is the one the kernel loads once it ships
   # a Surface Pro 11 board file (it tries a plain name, then .zst, then .xz), and
   # the two packages never install the same path.
