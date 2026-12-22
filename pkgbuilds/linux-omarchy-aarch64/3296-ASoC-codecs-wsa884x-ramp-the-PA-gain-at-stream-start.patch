@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Tue, 22 Dec 2026 15:00:00 -0500
+Subject: [PATCH] ASoC: codecs: wsa884x: ramp the PA gain at stream start on the SP11
+
+The amplifiers are unmuted one after the other at their full gain, which can
+pop and makes the stereo image move at the start of a stream.
+
+Lower the gain to -6 dB before an amplifier is switched on. 20 ms after the
+last amplifier of the stream is on, raise all of them in the same 1.5 dB
+steps, about one per millisecond. On mute, switch the amplifier off first and
+then restore the requested gain.
+
+PA Volume reports and accepts the requested volume during the ramp. Turning
+it down takes effect at once.
+
+This only runs where the PA fault recovery does, on the Surface Pro 11.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ sound/soc/codecs/wsa884x.c | 187 ++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 181 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+index 9a19af3..346cb07 100644
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -769,6 +769,11 @@ struct wsa884x_priv {
+ 	bool pa_watch;
+ 	unsigned int pa_faults;
+ 	unsigned long pa_fault_start;
++	/* Gain ramp, protected by ramp_lock. Gains are inverted register values. */
++	struct list_head ramp_node;
++	unsigned int ramp_gain;
++	unsigned int ramp_target;
++	bool ramp_active;
+ 	unsigned int supply_config;
+ 	bool supply_detected;
+ };
+@@ -1700,6 +1705,162 @@ static void wsa884x_init(struct wsa884x_priv *wsa884x)
+ 	wsa884x->hw_init = true;
+ }
+ 
++/*
++ * Bring the gain of all amplifiers of a stream up in the same steps, so that
++ * the start is free of pops and the stereo image doesn't move. The stream
++ * unmutes its amplifiers one after the other, and each one restarts the wait.
++ * Lock order: sp_lock, then ramp_lock.
++ */
++#define WSA884X_RAMP_DELAY_MS	20
++
++static DEFINE_MUTEX(ramp_lock);
++static LIST_HEAD(ramp_amps);
++static void wsa884x_ramp_work(struct work_struct *work);
++static DECLARE_DELAYED_WORK(ramp_work, wsa884x_ramp_work);
++
++static int wsa884x_write_gain(struct wsa884x_priv *wsa884x, unsigned int gain)
++{
++	return regmap_update_bits(wsa884x->regmap, WSA884X_DRE_CTL_1,
++				  WSA884X_DRE_CTL_1_CSR_GAIN_MASK,
++				  FIELD_PREP(WSA884X_DRE_CTL_1_CSR_GAIN_MASK, gain));
++}
++
++static void wsa884x_ramp_work(struct work_struct *work)
++{
++	struct wsa884x_priv *wsa884x, *next;
++
++	for (;;) {
++		scoped_guard(mutex, &ramp_lock) {
++			/* Another amplifier joined: wait for it. */
++			if (delayed_work_pending(&ramp_work))
++				return;
++
++			list_for_each_entry_safe(wsa884x, next, &ramp_amps, ramp_node) {
++				/* One step is 1.5 dB */
++				if (wsa884x->ramp_gain > wsa884x->ramp_target) {
++					if (wsa884x_write_gain(wsa884x, wsa884x->ramp_gain - 1)) {
++						dev_warn_ratelimited(wsa884x->dev,
++								     "PA gain ramp stopped\n");
++						list_del_init(&wsa884x->ramp_node);
++						continue;
++					}
++					wsa884x->ramp_gain--;
++				}
++				if (wsa884x->ramp_gain <= wsa884x->ramp_target) {
++					list_del_init(&wsa884x->ramp_node);
++					wsa884x->ramp_active = false;
++				}
++			}
++			if (list_empty(&ramp_amps))
++				return;
++		}
++		usleep_range(900, 1000);
++	}
++}
++
++/* Lower the gain before the amplifier is switched on. */
++static void wsa884x_ramp_prepare(struct wsa884x_priv *wsa884x)
++{
++	unsigned int val;
++
++	guard(mutex)(&ramp_lock);
++
++	list_del_init(&wsa884x->ramp_node);
++	if (!wsa884x->ramp_active) {
++		if (regmap_read(wsa884x->regmap, WSA884X_DRE_CTL_1, &val))
++			return;
++		wsa884x->ramp_target = FIELD_GET(WSA884X_DRE_CTL_1_CSR_GAIN_MASK, val);
++	}
++
++	wsa884x->ramp_gain = max_t(unsigned int, G_M6_DB, wsa884x->ramp_target);
++	wsa884x->ramp_active = true;
++	if (wsa884x_write_gain(wsa884x, wsa884x->ramp_gain))
++		dev_warn_ratelimited(wsa884x->dev, "PA gain not lowered\n");
++}
++
++static void wsa884x_ramp_start(struct wsa884x_priv *wsa884x)
++{
++	guard(mutex)(&ramp_lock);
++
++	if (!wsa884x->ramp_active)
++		return;
++	list_move_tail(&wsa884x->ramp_node, &ramp_amps);
++	mod_delayed_work(system_dfl_wq, &ramp_work,
++			 msecs_to_jiffies(WSA884X_RAMP_DELAY_MS));
++}
++
++/* The amplifier is off: put back the gain that was asked for. */
++static void wsa884x_ramp_stop(struct wsa884x_priv *wsa884x)
++{
++	guard(mutex)(&ramp_lock);
++
++	list_del_init(&wsa884x->ramp_node);
++	if (wsa884x->ramp_active && !wsa884x_write_gain(wsa884x, wsa884x->ramp_target))
++		wsa884x->ramp_active = false;
++}
++
++static void wsa884x_ramp_release(void *data)
++{
++	struct wsa884x_priv *wsa884x = data;
++
++	scoped_guard(mutex, &ramp_lock)
++		list_del_init(&wsa884x->ramp_node);
++	/* Nothing left to do for this amplifier, but it may still be running. */
++	flush_delayed_work(&ramp_work);
++}
++
++/* Report the volume that was asked for, not a step of the ramp. */
++static int wsa884x_pa_volume_get(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct wsa884x_priv *wsa884x = snd_soc_component_get_drvdata(component);
++	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
++
++	guard(mutex)(&ramp_lock);
++
++	if (!wsa884x->ramp_active)
++		return snd_soc_get_volsw(kcontrol, ucontrol);
++
++	ucontrol->value.integer.value[0] = mc->max - wsa884x->ramp_target;
++	return 0;
++}
++
++static int wsa884x_pa_volume_put(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct wsa884x_priv *wsa884x = snd_soc_component_get_drvdata(component);
++	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
++	long volume = ucontrol->value.integer.value[0];
++	unsigned int gain;
++	int ret;
++
++	guard(mutex)(&ramp_lock);
++
++	if (!wsa884x->ramp_active)
++		return snd_soc_put_volsw(kcontrol, ucontrol);
++
++	if (volume < 0 || volume > mc->max ||
++	    (mc->platform_max && volume > mc->platform_max))
++		return -EINVAL;
++
++	gain = mc->max - volume;
++	if (gain == wsa884x->ramp_target)
++		return 0;
++
++	/* Turn down at once. Only the ramp turns up. */
++	if (gain > wsa884x->ramp_gain) {
++		ret = wsa884x_write_gain(wsa884x, gain);
++		if (ret)
++			return ret;
++		wsa884x->ramp_gain = gain;
++	}
++	wsa884x->ramp_target = gain;
++
++	return 1;
++}
++
+ static void wsa884x_reset_pa_fsm(struct wsa884x_priv *wsa884x)
+ {
+ 	regmap_update_bits(wsa884x->regmap, WSA884X_PA_FSM_CTL0,
+@@ -2041,9 +2202,9 @@ static const SNDRV_CTL_TLVD_DECLARE_DB_RANGE(pa_gain,
+ );
+ 
+ static const struct snd_kcontrol_new wsa884x_snd_controls[] = {
+-	SOC_SINGLE_RANGE_TLV("PA Volume", WSA884X_DRE_CTL_1,
+-			     WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT,
+-			     0x0, 0x1f, 1, pa_gain),
++	SOC_SINGLE_EXT_TLV("PA Volume", WSA884X_DRE_CTL_1,
++			   WSA884X_DRE_CTL_1_CSR_GAIN_SHIFT, 0x1f, 1,
++			   wsa884x_pa_volume_get, wsa884x_pa_volume_put, pa_gain),
+ 	SOC_ENUM_EXT("WSA MODE", wsa884x_dev_mode_enum,
+ 		     wsa884x_dev_mode_get, wsa884x_dev_mode_put),
+ 	SOC_SINGLE_EXT("DAC Switch", WSA884X_PORT_DAC, 0, 1, 0,
+@@ -2117,12 +2278,16 @@ static int wsa884x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ 	guard(mutex)(&wsa884x->sp_lock);
+ 
+ 	if (mute) {
+-		snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
+-					      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
+-					      0x0);
++		/* With the ramp, hold the gain until the amplifier is off. */
++		if (!wsa884x->pa_watch)
++			snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
++						      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
++						      0x0);
+ 		snd_soc_component_write_field(component, WSA884X_PA_FSM_EN,
+ 					      WSA884X_PA_FSM_EN_GLOBAL_PA_EN_MASK,
+ 					      0x0);
++		if (wsa884x->pa_watch)
++			wsa884x_ramp_stop(wsa884x);
+ 
+ 	} else {
+ 		/*
+@@ -2143,6 +2308,9 @@ static int wsa884x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ 		    (sta1 & WSA884X_PA_ERROR_MASK))
+ 			wsa884x_recover_pa(wsa884x, false);
+ 
++		if (wsa884x->pa_watch)
++			wsa884x_ramp_prepare(wsa884x);
++
+ 		snd_soc_component_write_field(component, WSA884X_DRE_CTL_1,
+ 					      WSA884X_DRE_CTL_1_CSR_GAIN_EN_MASK,
+ 					      0x1);
+@@ -2155,6 +2323,8 @@ static int wsa884x_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ 			if (!regmap_read(wsa884x->regmap, WSA884X_PA_FSM_STA1, &sta1) &&
+ 			    (sta1 & WSA884X_PA_ERROR_MASK))
+ 				wsa884x_recover_pa(wsa884x, true);
++
++			wsa884x_ramp_start(wsa884x);
+ 		}
+ 	}
+ 
+@@ -2396,6 +2566,7 @@ static int wsa884x_probe(struct sdw_slave *pdev,
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&wsa884x->sp_lock);
++	INIT_LIST_HEAD(&wsa884x->ramp_node);
+ 	INIT_DELAYED_WORK(&wsa884x->pa_health_work, wsa884x_pa_health_work);
+ 	/*
+ 	 * The recovery was made and tested on the Surface Pro 11. On other
+@@ -2485,6 +2656,10 @@ static int wsa884x_probe(struct sdw_slave *pdev,
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_add_action_or_reset(dev, wsa884x_ramp_release, wsa884x);
++	if (ret)
++		return ret;
++
+ 	return devm_snd_soc_register_component(dev,
+ 					       &wsa884x_component_drv,
+ 					       wsa884x_dais,
+-- 
+2.56.0

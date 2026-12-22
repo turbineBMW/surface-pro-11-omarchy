@@ -9,7 +9,7 @@
 pkgbase=linux-omarchy-aarch64
 _kernel=linux-omarchy
 pkgver=7.3.8
-pkgrel=10.1
+pkgrel=10.2
 # NVIDIA's open kernel modules ship prebuilt as $_kernel-nvidia-open, built in
 # this recipe so every kernel lands with modules for it and nobody compiles
 # them through DKMS on a kernel update. Keep this version and the patches in
@@ -890,6 +890,10 @@ source=(
   3087-wifi-ath12k-select-multicast-rate-offset-by-link-band.patch
   3298-ASoC-codecs-wsa884x-fix-PA-volume-TLV-scale.patch
   3299-ASoC-qcom-x1e80100-raise-SP11-PA-volume-cap-to-15-dB.patch
+  3294-ASoC-qcom-audioreach-set-up-SPv5-speaker-protection.patch
+  3295-ASoC-codecs-lpass-wsa-macro-start-VI-feedback-with-playback.patch
+  3296-ASoC-codecs-wsa884x-ramp-the-PA-gain-at-stream-start.patch
+  3297-soundwire-qcom-recover-from-a-bus-clash-on-SP11-resume.patch
   3088-drm-msm-dp-reset-a-stuck-PSR-state-machine-before-eD.patch
   3089-drm-msm-dpu-don-t-start-the-INTF-timing-engine-while.patch
   3090-platform-surface-aggregator_registry-Add-the-thermal-sensors-on-the-Surface-Laptop-8.patch
@@ -1775,6 +1779,10 @@ sha256sums=('92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec'
             '26de768d22efb21a1676858ff4db87bb730e631d601743da566e1e54e3cde20f'
             'cb3404b74f9aaae19c2608360f6ef3873bfe26fa9d1b386dfc3394b20ecc2a43'
             'b2cfc9e44e35e6fe0bc1fcf87d3584149b6feafb2aa23720d5d9189263d18820'
+            '835e05b046c81b400e04fc217e65855e00a89cfea750063de87914688269a87b'
+            'c71235aa8289b0132d3d42bdb006f421500465228f93eddeefd3e94b372450b1'
+            'adbb0aa2b8a669c8b595dc6087259066ea6cde4851985336484069a239ce2bfb'
+            '92b65efa533634d45ecf40d0020e2e35469dca051abd0cd4d18170f95211be7d'
             '230777f6d4d089c2970712fee1eb7442dd39754b81061d6babef06053095b350'
             'c496a283afd399a572c57d09cf827567f5515cce4a853368de839ed850a047e7'
             '35759ae93f8a2d39f2c080432f215ff5588088ca646e74992406a1cc1d91924b'
@@ -2653,6 +2661,10 @@ b2sums=('5873e9fbacb6f5e5e8fbea280bd0372bc3b4dfd532716ec64910fda23191e7890e9b63e
         '3e1d532688a022f097580d6d5a23f81d52715daca0b4ab241e2e1fa9f456891db0e6feaad3ef50666338aa7c52729dd0e6e60b6ec1f632368fe8b2b96a014daa'
         'b889d2461d9e5b813e7c619a9b5f55851faeb5411f527c37f12373ef501716b339381d247540b2ee0357a2a13d9e00855458f723f2a2b1a9ab573593c9ee4b63'
         '1c8b1eaee8e068d1bf8c2c79c1ae5d0a82a7f69b4c18cf53672e0fdcb461c564cf672362893abfaea5d5c7b67b9ff3498a232b937c5741301fcfef9a93ba4533'
+        'f85f7cab31cc063da635ca78182af2f673e8e8ace23aba70353404d63c808a556a676bd65f0b22c89f27d2455fa017e4994774ac63e6a6f76d6d72020d747553'
+        'e46ff0be1fd7590bbfb363fe7e4e9806f9f755dfbda11a17a71c571035df4f39f2de778dcd476a5a156f438a7dbb75a459d3c158753c4ba06ab91a0267a024b5'
+        '25b11374348121d81b833722b2638d5f5c0921ff6f0675f8763da10790d1734d986f8e5a93b4c986a27bda14e141130fc41148ce5fb4dde10218dd89b79677a0'
+        'ab781ba3cc566e2d0fb019b1ec5c645ab46c00ad47dffd0b33d2dbd08d8887cb19a2840fc936836c601e3e90b1e2e5c8625b5e920cc27525509d8702d3e5f87c'
         '5c912cf393d50e4f4ec0d33dfa54a375ac0465cc769f71a651089e8243a6913bb91544c0d9e014e90025eab5860f73134c90f2cc30e7377c82844b29d92cd6b6'
         '8b4f4feec72b7454966c23c8660dd30db80ef5ad4296a42e1f21e02d3e09be5ce736ca02af6b51a8f0cbfeeb65291ef78b4e286d9ab5b1f6563fec128cb899f3'
         'ae5f4e5965c7cf7f87dbb0d57e3f92146a27d9306bebc19896dd11c080d7b6a5cbd9c0eaf69e78b6be66e4bc9486323e03b95578bd4c4954e78edc24367e2f5b'
@@ -2765,8 +2777,13 @@ _package() {
     'sof-firmware: firmware for Intel SOF audio'
     'wireless-regdb: to set the correct wireless channels of your country'
   )
-  # linux-omarchy-n1x is the name this package had.
-  conflicts=(linux-omarchy-n1x)
+  # linux-omarchy-n1x is the name this package had. The Surface Pro 11's
+  # speakers stay silent (3295) until its support package's audio profile
+  # switches their feedback on, which it does from 1-10.4.
+  conflicts=(
+    linux-omarchy-n1x
+    'microsoft-surface-pro-11-support<1-10.4'
+  )
   replaces=(linux-omarchy-n1x)
   provides=(
     ADIOS-MODULE

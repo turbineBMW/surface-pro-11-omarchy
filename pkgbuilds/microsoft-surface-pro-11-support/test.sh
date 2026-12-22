@@ -453,6 +453,19 @@ CHECK
 grep -q "name='SpkrLeft PA Volume' 27" "$package_dir/Surface11-HiFi.conf" &&
   grep -q "name='SpkrRight PA Volume' 27" "$package_dir/Surface11-HiFi.conf" ||
   fail "the speaker UCM sets the +15 dB (27) WSA884x PA ceiling"
+python - "$package_dir/Surface11-HiFi.conf" <<'CHECK' || fail "the speaker UCM switches the protection feedback on before the playback route, and never off"
+import re, sys
+conf = open(sys.argv[1]).read()
+speaker = conf[conf.index('SectionDevice."Speaker"'):conf.index('SectionDevice."Mic"')]
+enable = speaker[speaker.index("EnableSequence"):speaker.index("DisableSequence")]
+route = enable.index("name='WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1,0")
+names = ["SpkrLeft VISENSE Switch", "SpkrRight VISENSE Switch",
+         "WSA WSA_AIF_VI Mixer WSA_SPKR_VI_1", "WSA WSA_AIF_VI Mixer WSA_SPKR_VI_2"]
+sys.exit(0 if all(0 <= enable.find(f"name='{n}' 1\"") < route and conf.count(f"'{n}'") == 1 for n in names) else 1)
+CHECK
+alsatplg -c "$package_dir/$_topology.conf" -o "$scratch/tplg.bin" 2>/dev/null &&
+  echo "$_topology_sha256  $scratch/tplg.bin" | sha256sum -c --status ||
+  fail "the speaker protection topology is the one validated on the device"
 grep -q 'name = thermal  plugin = "http://lsp-plug.in/plugins/lv2/compressor_stereo"' \
   "$package_dir/50-surface-pro-11-speakers.conf" &&
   grep -q 'output = "mix_l:Out" input = "thermal:in_l"' "$package_dir/50-surface-pro-11-speakers.conf" &&

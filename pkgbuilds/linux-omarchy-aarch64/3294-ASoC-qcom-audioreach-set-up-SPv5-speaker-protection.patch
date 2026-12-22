@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Tue, 22 Dec 2026 15:00:00 -0500
+Subject: [PATCH] ASoC: qcom: audioreach: set up SPv5 speaker protection from the topology
+
+The DSP's speaker protection has two modules: one in the playback path, and
+one that reads the amplifiers' voltage and current feedback and reports the
+state of the voice coils to the first. The driver could enable them, but
+nothing connected them, gave them the speakers' data or set the feedback's
+format.
+
+When a graph has both modules, open it with the control link between them.
+Send the parameters that the topology holds for each module one by one, so
+that a refused one is reported and fails the stream. Take the coils' nominal
+resistance and temperature from that data. Use exact parameter sizes, since
+the DSP checks them. Set the feedback's DMA to 8 kHz and 32 bits, which is
+what the macro sends whatever the playback stream runs at.
+
+Look for the topology as <card>-spv5-tplg.bin first. Older kernels can't set
+these modules up, so they must not find it under the usual name. Without
+that file nothing changes.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ sound/soc/qcom/qdsp6/audioreach.c | 166 ++++++++++++++++++++++++++++++++++++++++++++++---
+ sound/soc/qcom/qdsp6/audioreach.h |   5 ++
+ sound/soc/qcom/qdsp6/topology.c   |  19 +++++-
+ 3 files changed, 179 insertions(+), 11 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index b9fc584..a5e17a0 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -109,6 +109,28 @@ struct apm_mod_conn_list_params {
+ 
+ #define APM_MOD_CONN_PSIZE(p, n) ALIGN(struct_size(p, conn_obj, n), 8)
+ 
++/* Control link between two modules, carrying one intent */
++struct apm_ctrl_link_cfg_obj {
++	uint32_t peer_1_mod_iid;
++	uint32_t peer_1_mod_ctrl_port_id;
++	uint32_t peer_2_mod_iid;
++	uint32_t peer_2_mod_ctrl_port_id;
++	uint32_t num_props;
++	struct apm_prop_data intent_prop;
++	uint32_t num_intents;
++	uint32_t intent_id;
++	struct apm_prop_data ver_prop;
++	uint32_t cfg_ver;
++} __packed;
++
++struct apm_mod_ctrl_link_cfg_params {
++	struct apm_module_param_data param_data;
++	uint32_t num_ctrl_links;
++	struct apm_ctrl_link_cfg_obj ctrl_link_obj[];
++} __packed;
++
++#define APM_MOD_CTRL_LINK_PSIZE(p, n) ALIGN(struct_size(p, ctrl_link_obj, n), 8)
++
+ struct apm_graph_open_params {
+ 	struct apm_cmd_header *cmd_header;
+ 	struct apm_sub_graph_params *sg_data;
+@@ -479,10 +501,38 @@ static void audioreach_populate_graph(struct q6apm *apm,
+ 	}
+ }
+ 
++/* The VI feedback module reports the voice coil state to the RX module. */
++static void audioreach_populate_sp_ctrl_link(struct apm_mod_ctrl_link_cfg_params *mcl,
++					     uint32_t vi_iid, uint32_t rx_iid)
++{
++	struct apm_ctrl_link_cfg_obj *link = &mcl->ctrl_link_obj[0];
++
++	mcl->param_data.module_instance_id = APM_MODULE_INSTANCE_ID;
++	mcl->param_data.param_id = APM_PARAM_ID_MODULE_CTRL_LINK_CFG;
++	mcl->param_data.param_size = struct_size(mcl, ctrl_link_obj, 1) -
++				     APM_MODULE_PARAM_DATA_SIZE;
++	mcl->num_ctrl_links = 1;
++
++	link->peer_1_mod_iid = vi_iid;
++	link->peer_1_mod_ctrl_port_id = SP_CTRL_PORT_ID;
++	link->peer_2_mod_iid = rx_iid;
++	link->peer_2_mod_ctrl_port_id = SP_CTRL_PORT_ID;
++	link->num_props = 2;
++	link->intent_prop.prop_id = APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST;
++	link->intent_prop.prop_size = sizeof(link->num_intents) + sizeof(link->intent_id);
++	link->num_intents = 1;
++	link->intent_id = INTENT_ID_SP_VI_TO_SP_RX;
++	link->ver_prop.prop_id = APM_MODULE_PROP_ID_CTRL_LINK_CFG_VER;
++	link->ver_prop.prop_size = sizeof(link->cfg_ver);
++	link->cfg_ver = 1;
++}
++
+ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 				 const struct audioreach_graph_info *info)
+ {
+-	int payload_size, sg_sz, cont_sz, ml_sz, mp_sz, mc_sz;
++	int payload_size, sg_sz, cont_sz, ml_sz, mp_sz, mc_sz, cl_sz = 0;
++	struct apm_mod_ctrl_link_cfg_params *mcl;
++	uint32_t sp_rx_iid = 0, sp_vi_iid = 0;
+ 	struct apm_module_param_data  *param_data;
+ 	struct apm_container_params *cont_params;
+ 	struct audioreach_container *container;
+@@ -519,6 +569,10 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 
+ 			list_for_each_entry(module, &container->modules_list, node) {
+ 				num_connections += module->num_connections;
++				if (module->module_id == MODULE_ID_SPEAKER_PROTECTION)
++					sp_rx_iid = module->instance_id;
++				else if (module->module_id == MODULE_ID_SPEAKER_PROTECTION_VI)
++					sp_vi_iid = module->instance_id;
+ 			}
+ 		}
+ 	}
+@@ -532,7 +586,10 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 	mp_sz = APM_MOD_PROP_PSIZE(mprop, num_modules);
+ 	mc_sz =	APM_MOD_CONN_PSIZE(mcon, num_connections);
+ 
+-	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz;
++	if (sp_rx_iid && sp_vi_iid)
++		cl_sz = APM_MOD_CTRL_LINK_PSIZE(mcl, 1);
++
++	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz + cl_sz;
+ 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_GRAPH_OPEN, 0);
+ 	if (IS_ERR(pkt))
+ 		return pkt;
+@@ -584,6 +641,11 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 	params.mod_conn_list_data->num_connections = num_connections;
+ 	p += mc_sz;
+ 
++	if (cl_sz) {
++		audioreach_populate_sp_ctrl_link(p, sp_vi_iid, sp_rx_iid);
++		p += cl_sz;
++	}
++
+ 	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs);
+ 
+ 	return pkt;
+@@ -851,6 +913,61 @@ static int audioreach_set_module_config(struct q6apm_graph *graph,
+ 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+ }
+ 
++/*
++ * Send the topology's parameters for a module one by one, so that the DSP
++ * reports which of them it refuses.
++ */
++static int audioreach_set_module_params(struct q6apm_graph *graph,
++					const struct audioreach_module *module)
++{
++	const struct apm_module_param_data *param;
++	struct apm_module_param_data *dst;
++	size_t left, size;
++	const u8 *src;
++	int rc;
++
++	if (!module->data)
++		return -ENODATA;
++
++	src = (const u8 *)module->data->data;
++	left = le32_to_cpu(module->data->size);
++
++	while (left) {
++		if (left < APM_MODULE_PARAM_DATA_SIZE)
++			return -EINVAL;
++
++		param = (const struct apm_module_param_data *)src;
++		if (param->param_size > left - APM_MODULE_PARAM_DATA_SIZE ||
++		    param->module_instance_id != module->instance_id)
++			return -EINVAL;
++
++		size = ALIGN(APM_MODULE_PARAM_DATA_SIZE + param->param_size, 8);
++		if (size > left)
++			return -EINVAL;
++
++		struct gpr_pkt *pkt __free(kfree) =
++			audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
++		if (IS_ERR(pkt))
++			return PTR_ERR(pkt);
++
++		dst = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++		memcpy(dst, param, APM_MODULE_PARAM_DATA_SIZE + param->param_size);
++		dst->error_code = 0;
++
++		rc = q6apm_send_cmd_sync(graph->apm, pkt, 0);
++		if (rc) {
++			dev_err(graph->dev, "Module %#x refused parameter %#x: %d\n",
++				module->instance_id, param->param_id, rc);
++			return rc;
++		}
++
++		src += size;
++		left -= size;
++	}
++
++	return 0;
++}
++
+ static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
+ 					   const struct audioreach_module *module,
+ 					   const struct audioreach_module_config *cfg)
+@@ -1400,7 +1517,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	struct gpr_pkt *pkt;
+ 	void *p;
+ 
+-	if (num_channels > 2) {
++	if (num_channels < 1 || num_channels > 2) {
+ 		dev_err(graph->dev, "Error: Invalid channels (%d)!\n", num_channels);
+ 		return -EINVAL;
+ 	}
+@@ -1423,10 +1540,13 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_OP_MODE_CFG;
+-	param_data->param_size = op_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = struct_size(&op_cfg->cfg, r0_t0_selection, num_channels);
+ 
+ 	op_cfg->cfg.num_channels = num_channels;
+ 	op_cfg->cfg.operation_mode = PARAM_ID_SP_VI_OP_MODE_NORMAL;
++	/* Use the resistance and temperature from the topology's thermal data. */
++	for (i = 0; i < num_channels; i++)
++		op_cfg->cfg.r0_t0_selection[i] = 1;
+ 	p += op_sz;
+ 
+ 	cm_cfg = p;
+@@ -1434,7 +1554,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_CHANNEL_MAP_CFG;
+-	param_data->param_size = cm_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = struct_size(&cm_cfg->cfg, channel_mapping, num_channels * 2);
+ 
+ 	cm_cfg->cfg.num_channels = num_channels * 2;
+ 	/* Convert the physical mapping to a logical mapping of the channels */
+@@ -1459,7 +1579,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	param_data->module_instance_id = module->instance_id;
+ 	param_data->error_code = 0;
+ 	param_data->param_id = PARAM_ID_SP_VI_EX_MODE_CFG;
+-	param_data->param_size = ex_sz - APM_MODULE_PARAM_DATA_SIZE;
++	param_data->param_size = sizeof(ex_cfg->cfg);
+ 
+ 	ex_cfg->cfg.factory_mode = 0;
+ 
+@@ -1470,6 +1590,23 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	return rc;
+ }
+ 
++/*
++ * The macro sends the speakers' V and I feedback at 8 kHz, whatever the
++ * playback stream runs at.
++ */
++static int audioreach_vi_dma_set_media_format(struct q6apm_graph *graph,
++					      const struct audioreach_module *module,
++					      const struct audioreach_module_config *cfg)
++{
++	struct audioreach_module_config vi_cfg = *cfg;
++
++	vi_cfg.sample_rate = 8000;
++	vi_cfg.bit_width = 32;
++	vi_cfg.bits_per_sample = 32;
++
++	return audioreach_codec_dma_set_media_format(graph, module, &vi_cfg);
++}
++
+ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 				const struct audioreach_module *module,
+ 				const struct audioreach_module_config *cfg)
+@@ -1508,7 +1645,12 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 		break;
+ 	case MODULE_ID_CODEC_DMA_SINK:
+ 	case MODULE_ID_CODEC_DMA_SOURCE:
+-		rc = audioreach_codec_dma_set_media_format(graph, module, cfg);
++		/* A source in a playback graph is the speaker feedback. */
++		if (module->module_id == MODULE_ID_CODEC_DMA_SOURCE &&
++		    cfg->direction == SNDRV_PCM_STREAM_PLAYBACK)
++			rc = audioreach_vi_dma_set_media_format(graph, module, cfg);
++		else
++			rc = audioreach_codec_dma_set_media_format(graph, module, cfg);
+ 		break;
+ 	case MODULE_ID_SAL:
+ 		rc = audioreach_sal_set_media_format(graph, module, cfg);
+@@ -1522,14 +1664,18 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 		rc = audioreach_gapless_set_media_format(graph, module, cfg);
+ 		break;
+ 	case MODULE_ID_SPEAKER_PROTECTION:
+-		rc = audioreach_speaker_protection(graph, module,
+-						   PARAM_ID_SP_OP_MODE_NORMAL);
++		rc = audioreach_set_module_params(graph, module);
++		if (!rc)
++			rc = audioreach_speaker_protection(graph, module,
++							   PARAM_ID_SP_OP_MODE_NORMAL);
+ 		if (!rc)
+ 			rc = audioreach_module_enable(graph, module, true);
+ 
+ 		break;
+ 	case MODULE_ID_SPEAKER_PROTECTION_VI:
+-		rc = audioreach_speaker_protection_vi(graph, module, cfg);
++		rc = audioreach_set_module_params(graph, module);
++		if (!rc)
++			rc = audioreach_speaker_protection_vi(graph, module, cfg);
+ 		if (!rc)
+ 			rc = audioreach_module_enable(graph, module, true);
+ 		break;
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 35541b2..c1d26dc 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -159,6 +159,11 @@ struct apm_module_prop_cfg {
+ } __packed;
+ 
+ #define APM_PARAM_ID_MODULE_CONN		0x08001004
++#define APM_PARAM_ID_MODULE_CTRL_LINK_CFG	0x08001061
++#define APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST 0x08001062
++#define APM_MODULE_PROP_ID_CTRL_LINK_CFG_VER	0x0800136F
++#define INTENT_ID_SP_VI_TO_SP_RX		0x08001204
++#define SP_CTRL_PORT_ID				0x80000000
+ 
+ struct apm_param_id_module_conn {
+ 	uint32_t num_connections;
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index aa2ab2b..1e26078 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -933,6 +933,9 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
+ 	case MODULE_ID_DISPLAY_PORT_SINK:
+ 		audioreach_widget_dp_module_load(mod, mod_array);
+ 		break;
++	case MODULE_ID_SPEAKER_PROTECTION:
++	case MODULE_ID_SPEAKER_PROTECTION_VI:
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1441,6 +1444,16 @@ int audioreach_tplg_init(struct snd_soc_component *component)
+ 	struct device *dev = component->dev;
+ 	int ret;
+ 
++	/*
++	 * A topology with speaker protection needs a kernel that can set it up,
++	 * so it has a name of its own that older kernels don't look for.
++	 */
++	char *spv5_fw_name __free(kfree) = kasprintf(GFP_KERNEL, "qcom/%s/%s-spv5-tplg.bin",
++						     card->driver_name,
++						     card->name);
++	if (!spv5_fw_name)
++		return -ENOMEM;
++
+ 	/* Inline with Qualcomm UCM configs and linux-firmware path */
+ 	char *tplg_fw_name __free(kfree) = kasprintf(GFP_KERNEL, "qcom/%s/%s-tplg.bin",
+ 						     card->driver_name,
+@@ -1449,7 +1462,11 @@ int audioreach_tplg_init(struct snd_soc_component *component)
+ 		return -ENOMEM;
+ 
+ 	const struct firmware *fw __free(firmware) = NULL;
+-	ret = request_firmware(&fw, tplg_fw_name, dev);
++	ret = firmware_request_nowarn(&fw, spv5_fw_name, dev);
++	if (ret < 0)
++		ret = request_firmware(&fw, tplg_fw_name, dev);
++	else
++		dev_info(dev, "using speaker protection topology %s\n", spv5_fw_name);
+ 	if (ret < 0) {
+ 		dev_err(dev, "tplg firmware loading %s failed %d\n", tplg_fw_name, ret);
+ 		return ret;
+-- 
+2.56.0
